@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import cos, radians
+from math import cos, radians, sin
 from pathlib import Path
 from typing import Any
 
 import json
+import logging
 
 from app.config import Settings
 from app.models.comfort import LiveAnalysisRequest, TimePeriodInput
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -66,24 +70,242 @@ class InfraredClient:
         self._sdk_client = SDKInfraredClient(api_key=self.settings.infrared_api_key)
         return self._sdk_client
 
-    def _square_polygon(self, latitude: float, longitude: float, side_m: float) -> dict[str, Any]:
-        half = side_m / 2.0
-        lat_delta = half / 111_320.0
-        lon_delta = half / (111_320.0 * max(cos(radians(latitude)), 0.2))
-        west = longitude - lon_delta
-        east = longitude + lon_delta
-        south = latitude - lat_delta
-        north = latitude + lat_delta
+    def _offset_to_geo(self, latitude: float, longitude: float, east_m: float, north_m: float) -> tuple[float, float]:
+        lon = longitude + (east_m / (111_320.0 * max(cos(radians(latitude)), 0.2)))
+        lat = latitude + (north_m / 111_320.0)
+        return lon, lat
+
+    def _square_polygon(
+        self,
+        latitude: float,
+        longitude: float,
+        half_extent_m: float,
+    ) -> dict[str, Any]:
+        safe_radius = max(float(half_extent_m), 1.0)
+        corners = [
+            (-safe_radius, -safe_radius),
+            (safe_radius, -safe_radius),
+            (safe_radius, safe_radius),
+            (-safe_radius, safe_radius),
+        ]
+        points: list[list[float]] = []
+        for east_m, north_m in corners:
+            lon, lat = self._offset_to_geo(latitude, longitude, east_m, north_m)
+            points.append([lon, lat])
+        if points:
+            points.append(points[0][:])
         return {
             "type": "Polygon",
-            "coordinates": [[
-                [west, south],
-                [east, south],
-                [east, north],
-                [west, north],
-                [west, south],
-            ]],
+            "coordinates": [points],
         }
+
+    def _scene_bounds(self, scene: dict[str, Any] | None) -> dict[str, list[float]] | None:
+        bounds = scene.get("bounds") if isinstance(scene, dict) else None
+        if not isinstance(bounds, dict):
+            return None
+        minimum = bounds.get("min")
+        maximum = bounds.get("max")
+        if not (isinstance(minimum, list) and isinstance(maximum, list) and len(minimum) >= 3 and len(maximum) >= 3):
+            return None
+        return {
+            "min": [float(minimum[0]), float(minimum[1]), float(minimum[2])],
+            "max": [float(maximum[0]), float(maximum[1]), float(maximum[2])],
+        }
+
+    def _scene_span_m(self, bounds: dict[str, list[float]] | None) -> float:
+        if not bounds:
+            return 0.0
+        span_x = max(bounds["max"][0] - bounds["min"][0], 0.0)
+        span_y = max(bounds["max"][1] - bounds["min"][1], 0.0)
+        return max(span_x, span_y)
+
+    def _scene_point_to_geo(
+        self,
+        latitude: float,
+        longitude: float,
+        anchor: list[float] | None,
+        point: list[float],
+    ) -> list[float]:
+        if not anchor:
+            return [longitude, latitude]
+        east_m = float(point[0]) - float(anchor[0])
+        north_m = float(point[1]) - float(anchor[1])
+        lon, lat = self._offset_to_geo(latitude, longitude, east_m, north_m)
+        return [lon, lat]
+
+    def _scene_polygon(self, latitude: float, longitude: float, radius_m: float) -> dict[str, Any]:
+        return self._square_polygon(latitude, longitude, radius_m)
+
+    def _buildings_in_polygon_sw_frame(
+        self,
+        buildings: dict[str, Any],
+        polygon: dict[str, Any],
+        latitude: float,
+        longitude: float,
+    ) -> dict[str, Any]:
+        """Shift building coordinates from anchor-relative metres to polygon-bbox-SW metres.
+
+        The SDK's assign_buildings_to_tiles expects flat [x, y, z, …] coordinates
+        measured from the SW corner of the analysis-polygon bounding box.
+        _scene_buildings produces coordinates centred on the analysis anchor,
+        which maps to (latitude, longitude) — the polygon centre.
+        The centre is (offset_x, offset_y) metres from the SW corner, so we
+        add that offset to every building's x and y values.
+        """
+        ring = polygon["coordinates"][0]
+        sw_lon = min(p[0] for p in ring)
+        sw_lat = min(p[1] for p in ring)
+        offset_x = (longitude - sw_lon) * 111_320.0 * cos(radians(latitude))
+        offset_y = (latitude - sw_lat) * 111_320.0
+
+        result: dict[str, Any] = {}
+        for key, bldg in buildings.items():
+            coords: list[float] = bldg["coordinates"]
+            shifted: list[float] = []
+            for i in range(0, len(coords), 3):
+                shifted.append(coords[i] + offset_x)
+                shifted.append(coords[i + 1] + offset_y)
+                shifted.append(coords[i + 2])
+            result[key] = {**bldg, "coordinates": shifted}
+        return result
+
+    def _transform_mesh_coordinates(
+        self,
+        coordinates: list[Any],
+        anchor: list[float] | None,
+    ) -> list[float]:
+        if not anchor:
+            flat_coordinates: list[float] = []
+            for value in coordinates:
+                if isinstance(value, (list, tuple)):
+                    flat_coordinates.extend(float(component) for component in value[:3])
+                else:
+                    flat_coordinates.append(float(value))
+            return flat_coordinates
+
+        transformed: list[float] = []
+        if coordinates and isinstance(coordinates[0], (list, tuple)):
+            points = coordinates  # already a list of triplets from the scene exporter
+        else:
+            points = [coordinates[index : index + 3] for index in range(0, len(coordinates), 3)]
+
+        for point in points:
+            if len(point) < 3:
+                continue
+            x = float(point[0]) - float(anchor[0])
+            y = float(point[1]) - float(anchor[1])
+            z = float(point[2]) - float(anchor[2])
+            transformed.extend([x, y, z])
+        return transformed
+
+    def _scene_anchor(self, scene: dict[str, Any] | None, bounds: dict[str, list[float]] | None) -> list[float] | None:
+        if isinstance(scene, dict):
+            analysis_anchor = scene.get("analysis_anchor")
+            if isinstance(analysis_anchor, list) and len(analysis_anchor) >= 3:
+                return [float(analysis_anchor[0]), float(analysis_anchor[1]), float(analysis_anchor[2])]
+            center = scene.get("center")
+            if isinstance(center, list) and len(center) >= 3:
+                return [float(center[0]), float(center[1]), float(center[2])]
+        if bounds:
+            min_x, min_y, min_z = bounds["min"]
+            max_x, max_y, max_z = bounds["max"]
+            return [(min_x + max_x) / 2.0, (min_y + max_y) / 2.0, (min_z + max_z) / 2.0]
+        return None
+
+    def _scene_buildings(self, scene: dict[str, Any], anchor: list[float] | None) -> dict[str, Any]:
+        buildings: dict[str, Any] = {}
+        geometry = scene.get("geometry", {}) if isinstance(scene, dict) else {}
+        for index, item in enumerate(geometry.get("buildings", []), start=1):
+            coordinates = item.get("coordinates") or []
+            if not coordinates:
+                continue
+            building_id = str(item.get("id") or f"building-{index:03d}")
+            buildings[building_id] = {
+                "mesh_id": index - 1,
+                "coordinates": self._transform_mesh_coordinates(coordinates, anchor),
+                "indices": [int(value) for value in item.get("triangles", [])] or None,
+            }
+        return buildings
+
+    def _scene_vegetation(
+        self,
+        scene: dict[str, Any],
+        latitude: float,
+        longitude: float,
+        anchor: list[float] | None,
+    ) -> dict[str, Any]:
+        vegetation: dict[str, Any] = {}
+        geometry = scene.get("geometry", {}) if isinstance(scene, dict) else {}
+        for index, tree in enumerate(geometry.get("trees", []), start=1):
+            position = tree.get("position") or tree.get("coordinates")
+            if not isinstance(position, list) or len(position) < 2:
+                continue
+            tree_id = str(tree.get("id") or f"tree-{index:03d}")
+            lon_lat = self._scene_point_to_geo(latitude, longitude, anchor, position)
+            vegetation[tree_id] = {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": lon_lat},
+                "properties": {
+                    "id": tree_id,
+                    "species_key": tree.get("species_key", ""),
+                    "species": tree.get("species", ""),
+                    "height_m": float(tree.get("height_m", 6.0)),
+                    "canopy_radius_m": float(tree.get("canopy_radius_m", 2.5)),
+                },
+            }
+        return vegetation
+
+    def _scene_ground_materials(
+        self,
+        scene: dict[str, Any],
+        latitude: float,
+        longitude: float,
+        anchor: list[float] | None,
+    ) -> dict[str, Any]:
+        material_map = {
+            "walkway": "concrete",
+            "plaza": "concrete",
+            "playground": "concrete",
+            "waiting_area": "concrete",
+            "car_park": "asphalt",
+            "ground": "soil",
+        }
+
+        ground_materials: dict[str, dict[str, Any]] = {}
+        geometry = scene.get("geometry", {}) if isinstance(scene, dict) else {}
+        for kind, material_name in material_map.items():
+            features = []
+            for index, item in enumerate(geometry.get(kind if kind != "waiting_area" else "waiting_areas", []), start=1):
+                coordinates = item.get("coordinates") or []
+                if not coordinates:
+                    continue
+                point_count = len(coordinates) // 3
+                if point_count < 3:
+                    continue
+                ring: list[list[float]] = []
+                for offset in range(0, len(coordinates), 3):
+                    point = [float(coordinates[offset]), float(coordinates[offset + 1]), float(coordinates[offset + 2])]
+                    ring.append(self._scene_point_to_geo(latitude, longitude, anchor, point))
+                if ring and ring[0] != ring[-1]:
+                    ring.append(ring[0])
+                features.append(
+                    {
+                        "type": "Feature",
+                        "geometry": {"type": "Polygon", "coordinates": [ring]},
+                        "properties": {
+                            "id": item.get("id") or f"{kind}-{index:03d}",
+                            "kind": kind,
+                            "surface_type": item.get("surface_type", kind),
+                        },
+                    }
+                )
+            if features:
+                ground_materials[material_name] = {
+                    "type": "FeatureCollection",
+                    "features": features,
+                }
+
+        return ground_materials
 
     def _time_period(self, time_period: TimePeriodInput | None):
         from infrared_sdk.models import TimePeriod
@@ -139,6 +361,17 @@ class InfraredClient:
                 clean_row.append(None if numeric != numeric else numeric)
             serialized.append(clean_row)
         return serialized
+
+    def _grid_shape(self, grid: Any) -> tuple[int, int]:
+        if hasattr(grid, "shape") and len(grid.shape) >= 2:
+            return int(grid.shape[0]), int(grid.shape[1])
+
+        if isinstance(grid, list) and grid:
+            rows = len(grid)
+            cols = max((len(row) for row in grid if isinstance(row, list)), default=0)
+            return rows, cols
+
+        return 0, 0
 
     def _grid_bounds(self, polygon: dict[str, Any], grid: Any) -> list[float]:
         coordinates = polygon["coordinates"][0]
@@ -211,8 +444,25 @@ class InfraredClient:
 
         latitude = request.latitude
         longitude = request.longitude
-        polygon = self._square_polygon(latitude, longitude, request.area_size_m)
-        buildings, vegetation, ground_materials = self._area_layers(polygon)
+        scene = request.scene if isinstance(request.scene, dict) else None
+        scene_bounds = self._scene_bounds(scene)
+        scene_anchor = self._scene_anchor(scene, scene_bounds)
+        scene_span = self._scene_span_m(scene_bounds)
+        requested_side = (
+            float(request.footprint_side_m)
+            if request.footprint_side_m is not None
+            else (float(request.radius_m) * 2.0 if request.radius_m is not None else float(request.area_size_m))
+        )
+        requested_half_extent = max(requested_side / 2.0, 1.0)
+        scene_half_extent = requested_half_extent
+        polygon = self._scene_polygon(latitude, longitude, scene_half_extent) if scene_bounds else self._square_polygon(latitude, longitude, requested_half_extent)
+        if scene and scene_bounds:
+            buildings_raw = self._scene_buildings(scene, scene_anchor)
+            buildings = self._buildings_in_polygon_sw_frame(buildings_raw, polygon, latitude, longitude)
+            vegetation = self._scene_vegetation(scene, latitude, longitude, scene_anchor)
+            ground_materials = self._scene_ground_materials(scene, latitude, longitude, scene_anchor)
+        else:
+            buildings, vegetation, ground_materials = self._area_layers(polygon)
         location = self._location(latitude, longitude)
 
         from infrared_sdk.analyses.types import (
@@ -241,7 +491,7 @@ class InfraredClient:
                 longitude=longitude,
             )
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "m/s"))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "m/s", scene_radius_m=scene_half_extent))
 
         if analysis_name == "sky_view_factors":
             payload = SvfModelRequest(
@@ -250,7 +500,7 @@ class InfraredClient:
                 longitude=longitude,
             )
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "%"))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "%", scene_radius_m=scene_half_extent))
 
         if analysis_name in {"direct_sun_hours", "daylight_availability"}:
             payload = SolarModelRequest(
@@ -260,7 +510,7 @@ class InfraredClient:
                 time_period=self._time_period(request.time_period),
             )
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "hours"))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "hours", scene_radius_m=scene_half_extent))
 
         _weather_uuid, weather_data, tp = self._weather_bundle(
             latitude,
@@ -282,7 +532,7 @@ class InfraredClient:
                 **wind_fields,
             )
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "class index"))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "class index", scene_radius_m=scene_half_extent))
 
         if analysis_name == "solar_radiation":
             payload = SolarRadiationModelRequest.from_weatherfile_payload(
@@ -292,7 +542,7 @@ class InfraredClient:
                 weather_data=weather_data,
             )
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "W/m^2"))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "W/m^2", scene_radius_m=scene_half_extent))
 
         if analysis_name == "thermal_comfort_index":
             payload = UtciModelRequest.from_weatherfile_payload(
@@ -302,7 +552,7 @@ class InfraredClient:
                 weather_data=weather_data,
             )
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "degC"))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "degC", scene_radius_m=scene_half_extent))
 
         if analysis_name == "thermal_comfort_statistics":
             payload = TcsModelRequest.from_weatherfile_payload(
@@ -315,13 +565,14 @@ class InfraredClient:
                 weather_data=weather_data,
             )
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "fraction"))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "fraction", scene_radius_m=scene_half_extent))
 
         return None
 
-    def _result_payload(self, result: Any, polygon: dict[str, Any], unit: str) -> dict[str, Any]:
+    def _result_payload(self, result: Any, polygon: dict[str, Any], unit: str, scene_radius_m: float | None = None) -> dict[str, Any]:
         grid = getattr(result, "merged_grid", None)
         serialized_grid = self._serialize_grid(grid) if grid is not None else []
+        grid_rows, grid_cols = self._grid_shape(grid) if grid is not None else (0, 0)
         min_value = None
         max_value = None
         if grid is not None:
@@ -333,19 +584,37 @@ class InfraredClient:
             except Exception:
                 min_value = None
                 max_value = None
-        return {
+        footprint_side_m = float(scene_radius_m) * 2.0 if scene_radius_m is not None else None
+        cell_size_m = None
+        if footprint_side_m is not None and grid_rows > 0 and grid_cols > 0:
+            grid_side = max(grid_rows, grid_cols)
+            cell_size_m = footprint_side_m / float(max(grid_side - 1, 1))
+        payload = {
             "analysis_name": str(getattr(result, "analysis_type", "")),
             "unit": unit,
             "grid": serialized_grid,
+            "grid_rows": grid_rows,
+            "grid_cols": grid_cols,
             "bounds": self._grid_bounds(polygon, grid) if grid is not None else [],
             "min": min_value,
             "max": max_value,
             "min_legend": float(getattr(result, "min_legend", min_value)) if getattr(result, "min_legend", None) is not None else min_value,
             "max_legend": float(getattr(result, "max_legend", max_value)) if getattr(result, "max_legend", None) is not None else max_value,
+            "scene_radius_m": scene_radius_m,
+            "footprint_side_m": footprint_side_m,
+            "cell_size_m": cell_size_m,
+            "grid_span_m": footprint_side_m,
+            "debug_polygon": polygon,
         }
+        return payload
 
     def run_live_analysis(self, analysis_name: str, request: LiveAnalysisRequest) -> InfraredAnalysisResult:
-        live = self._run_real_analysis(analysis_name, request)
+        try:
+            live = self._run_real_analysis(analysis_name, request)
+        except Exception:
+            logger.exception("Live analysis failed; falling back to mock response", extra={"analysis_name": analysis_name})
+            live = None
+
         if live is not None:
             return live
         return self._mock_response(analysis_name)

@@ -61,11 +61,14 @@ class LiveAnalysisRequest(BaseModel):
     latitude: float = 48.1983
     longitude: float = 11.575
     area_size_m: int = 500
+    footprint_side_m: int | None = None
+    radius_m: int | None = None
     wind_speed: int = 10
     wind_direction: int = 180
     weather_radius_km: int = 50
     weather_file_uuid: str | None = None
     time_period: TimePeriodInput | None = None
+    scene: dict[str, Any] | None = None
     criteria: str = "lawson-lddc"
     subtype: str = "heat-stress"
 

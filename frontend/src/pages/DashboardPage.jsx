@@ -36,10 +36,11 @@ const defaultLiveForm = {
   latitude: defaultLocation.lat.toFixed(4),
   longitude: defaultLocation.lon.toFixed(4),
   weather_file_uuid: '',
+  radius_m: '250',
   start_month: '6',
   start_day: '1',
   start_hour: '9',
-  start_meridiem: 'PM',
+  start_meridiem: 'AM',
   end_month: '6',
   end_day: '1',
   end_hour: '5',
@@ -51,9 +52,11 @@ export default function DashboardPage() {
   const [timeIndex, setTimeIndex] = useState(2)
   const [showAreas, setShowAreas] = useState(true)
   const [showTrees, setShowTrees] = useState(true)
+  const [showHeatmap, setShowHeatmap] = useState(true)
   const [projectLocation, setProjectLocation] = useState(defaultLocation)
   const [pickedLocation, setPickedLocation] = useState(defaultLocation)
   const [locationModalOpen, setLocationModalOpen] = useState(false)
+  const [radiusDraft, setRadiusDraft] = useState(defaultLiveForm.radius_m)
   const [liveForm, setLiveForm] = useState(defaultLiveForm)
   const [liveState, setLiveState] = useState({
     loading: false,
@@ -151,6 +154,7 @@ export default function DashboardPage() {
     }
 
     const weatherFileUuid = liveForm.weather_file_uuid.trim()
+    const radiusM = Number.parseFloat(liveForm.radius_m)
     const startHour12 = Number.parseInt(liveForm.start_hour, 10)
     const startHour24 = liveForm.start_meridiem === 'PM' ? (startHour12 % 12) + 12 : startHour12 % 12
     const endHour12 = Number.parseInt(liveForm.end_hour, 10)
@@ -160,6 +164,9 @@ export default function DashboardPage() {
       latitude,
       longitude,
       weather_file_uuid: weatherFileUuid || null,
+      footprint_side_m: Number.isFinite(radiusM) && radiusM > 0 ? radiusM : null,
+      radius_m: null,
+      scene: data.scene ?? null,
       time_period: {
         start_month: Number.parseInt(liveForm.start_month, 10),
         start_day: Number.parseInt(liveForm.start_day, 10),
@@ -182,6 +189,13 @@ export default function DashboardPage() {
         result: null,
       })
     }
+  }
+
+  const applyRadius = () => {
+    setLiveForm((current) => ({
+      ...current,
+      radius_m: radiusDraft.trim(),
+    }))
   }
 
   return (
@@ -209,7 +223,10 @@ export default function DashboardPage() {
           </SidebarSection>
 
           <SidebarSection title="Layers">
-            <LayerToggles layers={data.layers} />
+            <LayerToggles
+              layers={data.layers.map((l) => l.id === 'utci' ? { ...l, enabled: showHeatmap } : l)}
+              onToggle={(id) => { if (id === 'utci') setShowHeatmap((v) => !v) }}
+            />
           </SidebarSection>
 
           <SidebarSection title="Run Analysis">
@@ -361,6 +378,28 @@ export default function DashboardPage() {
               </div>
 
               <label className="grid gap-1 text-[0.62rem] font-semibold uppercase tracking-[0.14em] text-[var(--muted)]">
+                <span>Simulation Footprint (m)</span>
+                <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+                  <input
+                    className="rounded-lg border border-[var(--border)] bg-white px-2 py-2 text-[0.72rem] text-[var(--text)] outline-none transition focus:border-[var(--accent)]"
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={radiusDraft}
+                    onChange={(event) => setRadiusDraft(event.target.value)}
+                  />
+                  <button
+                    className="btn-p px-3 py-2 text-[0.66rem]"
+                    type="button"
+                    onClick={applyRadius}
+                    style={{ width: 'auto', minWidth: 72 }}
+                  >
+                    Apply
+                  </button>
+                </div>
+              </label>
+
+              <label className="grid gap-1 text-[0.62rem] font-semibold uppercase tracking-[0.14em] text-[var(--muted)]">
                 <span>Weather File UUID</span>
                 <input
                   className="rounded-lg border border-[var(--border)] bg-white px-2 py-2 text-[0.72rem] text-[var(--text)] outline-none transition focus:border-[var(--accent)]"
@@ -401,6 +440,14 @@ export default function DashboardPage() {
                       <div className="text-[0.56rem] uppercase tracking-[0.12em] text-[var(--muted)]">Max</div>
                       <div className="font-semibold">{liveState.result.max ?? 'n/a'}</div>
                     </div>
+                    <div>
+                      <div className="text-[0.56rem] uppercase tracking-[0.12em] text-[var(--muted)]">Footprint (m)</div>
+                      <div className="font-semibold">{liveState.result.footprint_side_m ?? 'n/a'}</div>
+                    </div>
+                    <div>
+                      <div className="text-[0.56rem] uppercase tracking-[0.12em] text-[var(--muted)]">Cell Size (m)</div>
+                      <div className="font-semibold">{liveState.result.cell_size_m ? liveState.result.cell_size_m.toFixed(4) : 'n/a'}</div>
+                    </div>
                   </div>
                 </div>
               ) : null}
@@ -429,6 +476,9 @@ export default function DashboardPage() {
           timeLabel={currentFrame?.label}
           treeRoi={data.tree_roi}
           scene={data.scene}
+          liveUtcResult={liveState.result}
+          showHeatmap={showHeatmap}
+          simulationRadiusM={Number.parseFloat(radiusDraft)}
           showAreas={showAreas}
           showTrees={showTrees}
         />

@@ -12,7 +12,9 @@
     { "id": "shade", "label": "Shade", "enabled": true },
     { "id": "irradiance", "label": "Solar Irradiance", "enabled": true },
     { "id": "svf", "label": "Sky View Factor", "enabled": true },
-    { "id": "trees", "label": "Tree ROI", "enabled": true }
+    { "id": "walkways", "label": "Walkways", "enabled": true },
+    { "id": "trees", "label": "Trees", "enabled": true },
+    { "id": "tree_roi", "label": "Tree ROI", "enabled": true }
   ],
   "time_frames": [
     { "label": "08:00", "hour": 8, "minute": 0 },
@@ -154,4 +156,3 @@
     { "id": "stop-3", "label": "Civic Plaza", "score": 0.21, "classification": "Heat Trap" }
   ]
 }
-

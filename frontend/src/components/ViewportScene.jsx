@@ -25,12 +25,198 @@ function disposeObject3D(object) {
     }
     if (child.material) {
       if (Array.isArray(child.material)) {
-        child.material.forEach((material) => material.dispose())
+        child.material.forEach((material) => {
+          if (material.map?.dispose) material.map.dispose()
+          material.dispose()
+        })
       } else {
+        if (child.material.map?.dispose) child.material.map.dispose()
         child.material.dispose()
       }
     }
   })
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t
+}
+
+function hexToRgbTuple(hex) {
+  const color = new THREE.Color(hex)
+  return [Math.round(color.r * 255), Math.round(color.g * 255), Math.round(color.b * 255)]
+}
+
+function sampleHeatmapColor(t) {
+  const stops = [
+    [0.0, '#1d4ed8'],
+    [0.25, '#38bdf8'],
+    [0.45, '#86efac'],
+    [0.62, '#fde68a'],
+    [0.8, '#fb923c'],
+    [1.0, '#ef4444'],
+  ]
+
+  const value = clamp(t, 0, 1)
+  let lower = stops[0]
+  let upper = stops[stops.length - 1]
+
+  for (let index = 0; index < stops.length - 1; index += 1) {
+    const current = stops[index]
+    const next = stops[index + 1]
+    if (value >= current[0] && value <= next[0]) {
+      lower = current
+      upper = next
+      break
+    }
+  }
+
+  const span = Math.max(upper[0] - lower[0], 0.0001)
+  const localT = (value - lower[0]) / span
+  const [lr, lg, lb] = hexToRgbTuple(lower[1])
+  const [ur, ug, ub] = hexToRgbTuple(upper[1])
+  return [
+    Math.round(lerp(lr, ur, localT)),
+    Math.round(lerp(lg, ug, localT)),
+    Math.round(lerp(lb, ub, localT)),
+  ]
+}
+
+function buildHeatmapTexture(grid, minValue, maxValue) {
+  if (!Array.isArray(grid) || !grid.length || !Array.isArray(grid[0]) || !grid[0].length) {
+    return null
+  }
+
+  const rows = grid.length
+  const cols = Math.max(...grid.map((row) => (Array.isArray(row) ? row.length : 0)))
+  if (!rows || !cols) return null
+
+  const range = Math.max((Number.isFinite(maxValue) ? maxValue : 0) - (Number.isFinite(minValue) ? minValue : 0), 0.0001)
+  const canvas = document.createElement('canvas')
+  canvas.width = cols
+  canvas.height = rows
+  const context = canvas.getContext('2d')
+  if (!context) return null
+
+  const image = context.createImageData(cols, rows)
+  for (let row = 0; row < rows; row += 1) {
+    for (let col = 0; col < cols; col += 1) {
+      const pixelIndex = (row * cols + col) * 4
+      const sourceRow = grid[rows - 1 - row] || []
+      const rawValue = sourceRow[col]
+      const normalized = rawValue == null || Number.isNaN(rawValue)
+        ? 0
+        : clamp((rawValue - minValue) / range, 0, 1)
+      const [r, g, b] = sampleHeatmapColor(normalized)
+      image.data[pixelIndex] = r
+      image.data[pixelIndex + 1] = g
+      image.data[pixelIndex + 2] = b
+      image.data[pixelIndex + 3] = 255
+    }
+  }
+
+  context.putImageData(image, 0, 0)
+
+  const texture = new THREE.CanvasTexture(canvas)
+  texture.colorSpace = THREE.SRGBColorSpace
+  texture.minFilter = THREE.NearestFilter
+  texture.magFilter = THREE.NearestFilter
+  texture.generateMipmaps = false
+  texture.needsUpdate = true
+  return texture
+}
+
+function getHeatmapMetrics(liveUtcResult, bounds, renderScale, fallbackFootprintSideM) {
+  const gridRows = Number.isFinite(liveUtcResult?.grid_rows)
+    ? liveUtcResult.grid_rows
+    : Array.isArray(liveUtcResult?.grid)
+      ? liveUtcResult.grid.length
+      : 0
+  const gridCols = Number.isFinite(liveUtcResult?.grid_cols)
+    ? liveUtcResult.grid_cols
+    : Array.isArray(liveUtcResult?.grid?.[0])
+      ? liveUtcResult.grid[0].length
+      : 0
+
+  const footprintSideM = Number.isFinite(liveUtcResult?.grid_span_m) && liveUtcResult.grid_span_m > 0
+    ? liveUtcResult.grid_span_m
+    : Number.isFinite(liveUtcResult?.footprint_side_m) && liveUtcResult.footprint_side_m > 0
+      ? liveUtcResult.footprint_side_m
+      : Number.isFinite(liveUtcResult?.scene_radius_m) && liveUtcResult.scene_radius_m > 0
+        ? liveUtcResult.scene_radius_m * 2
+        : Number.isFinite(fallbackFootprintSideM) && fallbackFootprintSideM > 0
+          ? fallbackFootprintSideM
+          : null
+
+  const cellsAcross = Math.max(gridRows, gridCols, 0)
+  const cellSizeM = footprintSideM && cellsAcross > 0 ? footprintSideM / cellsAcross : null
+  const heatmapSideM = footprintSideM && cellsAcross > 0 ? cellSizeM * cellsAcross : footprintSideM
+  const heatmapSizeWorld = Number.isFinite(heatmapSideM) ? heatmapSideM * renderScale : null
+
+  return {
+    gridRows,
+    gridCols,
+    cellsAcross,
+    footprintSideM,
+    cellSizeM,
+    heatmapSideM,
+    heatmapSizeWorld,
+  }
+}
+
+function getAnalysisAnchor(sceneData, bounds) {
+  const anchor = sceneData?.analysis_anchor
+  if (Array.isArray(anchor) && anchor.length >= 3) {
+    return anchor
+  }
+  if (Array.isArray(sceneData?.center) && sceneData.center.length >= 3) {
+    return sceneData.center
+  }
+  if (bounds?.min && bounds?.max) {
+    return [
+      (bounds.min[0] + bounds.max[0]) / 2,
+      (bounds.min[1] + bounds.max[1]) / 2,
+      (bounds.min[2] + bounds.max[2]) / 2,
+    ]
+  }
+  return [0, 0, 0]
+}
+
+function getFootprintAnchor(sceneData, bounds) {
+  if (Array.isArray(sceneData?.center) && sceneData.center.length >= 3) {
+    return sceneData.center
+  }
+  return getAnalysisAnchor(sceneData, bounds)
+}
+
+function getAnalysisFootprintSize(radius, exportMode, renderScale, bounds) {
+  if (Number.isFinite(radius) && radius > 0) {
+    return radius * (exportMode ? renderScale : 1)
+  }
+  return getHeatmapMetrics(null, bounds, renderScale, radius).heatmapSizeWorld ?? 220
+}
+
+function buildDashedSquare(sideLength) {
+  const safeHalf = Math.max(sideLength / 2, 1)
+  const points = []
+  points.push(new THREE.Vector3(-safeHalf, 0, -safeHalf))
+  points.push(new THREE.Vector3(safeHalf, 0, -safeHalf))
+  points.push(new THREE.Vector3(safeHalf, 0, safeHalf))
+  points.push(new THREE.Vector3(-safeHalf, 0, safeHalf))
+  points.push(new THREE.Vector3(-safeHalf, 0, -safeHalf))
+  const geometry = new THREE.BufferGeometry().setFromPoints(points)
+  const material = new THREE.LineDashedMaterial({
+    color: 0x8b949e,
+    dashSize: safeHalf * 0.08,
+    gapSize: safeHalf * 0.05,
+    linewidth: 1,
+    transparent: true,
+    opacity: 0.92,
+  })
+  const line = new THREE.Line(geometry, material)
+  line.computeLineDistances()
+  line.position.y = 0.28
+  line.renderOrder = 40
+  return line
 }
 
 function getExportBounds(sceneData, features) {
@@ -360,7 +546,20 @@ function getCameraLimits(sceneData, exportMode) {
   }
 }
 
-export default function ViewportScene({ features, comfortSamples, summary, cityName, timeLabel, treeRoi, scene: sceneData, showAreas = true, showTrees = true }) {
+export default function ViewportScene({
+  features,
+  comfortSamples,
+  summary,
+  cityName,
+  timeLabel,
+  treeRoi,
+  scene: sceneData,
+  liveUtcResult,
+  showHeatmap = true,
+  simulationRadiusM,
+  showAreas = true,
+  showTrees = true,
+}) {
   const mountRef = useRef(null)
   const rendererRef = useRef(null)
   const cameraRef = useRef(null)
@@ -387,6 +586,19 @@ export default function ViewportScene({ features, comfortSamples, summary, cityN
   const bounds = useMemo(() => getExportBounds(sceneData, visibleFeatures), [sceneData, visibleFeatures])
   const renderScale = useMemo(() => getSceneScale(bounds), [bounds])
   const cameraLimits = useMemo(() => getCameraLimits(sceneData, exportMode), [sceneData, exportMode])
+  const previewRadius = useMemo(() => {
+    const radius = Number.parseFloat(simulationRadiusM)
+    if (!Number.isFinite(radius) || radius <= 0) return null
+    return radius
+  }, [simulationRadiusM])
+  const heatmapMetrics = useMemo(
+    () => getHeatmapMetrics(liveUtcResult, bounds, renderScale, previewRadius),
+    [bounds, liveUtcResult, previewRadius, renderScale],
+  )
+  const heatmapTexture = useMemo(() => {
+    if (!liveUtcResult || !showHeatmap) return null
+    return buildHeatmapTexture(liveUtcResult.grid, liveUtcResult.min, liveUtcResult.max)
+  }, [liveUtcResult, showHeatmap])
 
   const updateCamera = useCallback(() => {
     const camera = cameraRef.current
@@ -567,6 +779,43 @@ export default function ViewportScene({ features, comfortSamples, summary, cityN
     grid.material.transparent = true
     grid.material.opacity = 0.22
     scene.add(grid)
+
+    let heatmapPlane = null
+    if (heatmapTexture) {
+      const footprintAnchor = getFootprintAnchor(sceneData, bounds)
+      const heatmapAnchor = mapExportPoint(footprintAnchor, bounds, renderScale)
+      const heatmapSize = heatmapMetrics.heatmapSizeWorld ?? 220
+      const heatmapMaterial = new THREE.MeshBasicMaterial({
+        map: heatmapTexture,
+        transparent: true,
+        opacity: 0.68,
+        depthWrite: false,
+        depthTest: false,
+        side: THREE.DoubleSide,
+      })
+      heatmapMaterial.toneMapped = false
+      heatmapPlane = new THREE.Mesh(
+        new THREE.PlaneGeometry(heatmapSize, heatmapSize).rotateX(-Math.PI / 2),
+        heatmapMaterial,
+      )
+      heatmapPlane.rotation.y = Math.PI
+      heatmapPlane.position.x = heatmapAnchor.x
+      heatmapPlane.position.z = heatmapAnchor.z
+      heatmapPlane.position.y = 0.14
+      heatmapPlane.renderOrder = 20
+      scene.add(heatmapPlane)
+    }
+
+    let radiusPreview = null
+    if (previewRadius) {
+      const previewSize = previewRadius * renderScale
+      radiusPreview = buildDashedSquare(previewSize)
+      const footprintAnchor = getFootprintAnchor(sceneData, bounds)
+      const previewAnchor = mapExportPoint(footprintAnchor, bounds, renderScale)
+      radiusPreview.position.x = previewAnchor.x
+      radiusPreview.position.z = previewAnchor.z
+      scene.add(radiusPreview)
+    }
 
     const root = new THREE.Group()
     scene.add(root)
@@ -971,7 +1220,7 @@ export default function ViewportScene({ features, comfortSamples, summary, cityN
       treeGroupRef.current = null
       areaGroupRef.current = null
     }
-  }, [bounds, cameraLimits.maxRadius, cameraLimits.minRadius, cameraLimits.panScale, clearSelection, exportMode, focusSelected, renderScale, sceneData, sampleByFeature, setSelectedObject, treeRoi, updateCamera, visibleFeatures])
+  }, [bounds, cameraLimits.maxRadius, cameraLimits.minRadius, cameraLimits.panScale, clearSelection, exportMode, focusSelected, heatmapMetrics, heatmapTexture, previewRadius, renderScale, sceneData, sampleByFeature, setSelectedObject, treeRoi, updateCamera, visibleFeatures])
 
   return (
     <div className="viewport-shell">
@@ -993,6 +1242,19 @@ export default function ViewportScene({ features, comfortSamples, summary, cityN
               <span>{item.label}</span>
             </div>
           ))}
+          {heatmapTexture ? (
+            <div className="lr">
+              <div
+                className="lsw"
+                style={{
+                  background: 'linear-gradient(90deg, #1d4ed8 0%, #38bdf8 25%, #86efac 45%, #fde68a 62%, #fb923c 80%, #ef4444 100%)',
+                  border: '1px solid rgba(0,0,0,.08)',
+                  width: 36,
+                }}
+              />
+              <span>UTCI Heatmap</span>
+            </div>
+          ) : null}
         </div>
         <div className="lr"><div className="lsw" style={{ background: '#bad8ee', border: '1px solid #cfe3f5' }} />Context Buildings</div>
         <div className="lr"><div className="lsw" style={{ background: '#22c55e' }} />Tree Canopy</div>
@@ -1075,4 +1337,3 @@ export default function ViewportScene({ features, comfortSamples, summary, cityN
     </div>
   )
 }
-

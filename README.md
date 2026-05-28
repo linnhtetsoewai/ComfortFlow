@@ -191,7 +191,7 @@ For UTCI specifically, the live path currently needs:
 - a latitude / longitude pair
 - either a `weather_file_uuid` or a weather lookup radius
 - a `time_period` when you want something other than the default June daytime window
-- geometry data from the Rhino export so buildings, vegetation, and ground layers can be sent to Infrared
+- geometry data from the Rhino export or dashboard scene payload so buildings, vegetation, and ground layers can be sent to Infrared
 
 The SDK methods already wired or inspected for this first pass are:
 

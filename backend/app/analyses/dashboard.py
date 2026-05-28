@@ -25,7 +25,9 @@ DEFAULT_LAYERS = [
     {"id": "shade", "label": "Shade", "enabled": True},
     {"id": "irradiance", "label": "Solar Irradiance", "enabled": True},
     {"id": "svf", "label": "Sky View Factor", "enabled": True},
-    {"id": "trees", "label": "Tree ROI", "enabled": True},
+    {"id": "walkways", "label": "Walkways", "enabled": True},
+    {"id": "trees", "label": "Trees", "enabled": True},
+    {"id": "tree_roi", "label": "Tree ROI", "enabled": True},
 ]
 
 
@@ -130,6 +132,7 @@ def build_scene_from_rhino_export(export_data: dict[str, Any]) -> dict[str, Any]
 
     bounds = _bbox_from_points(all_points) if all_points else None
     center = _centroid(all_points) if all_points else [0.0, 0.0, 0.0]
+    analysis_anchor = _analysis_anchor_from_buildings(geometry_layers["buildings"], center)
 
     feature_sources = (
         geometry_layers["buildings"][:3]
@@ -152,6 +155,7 @@ def build_scene_from_rhino_export(export_data: dict[str, Any]) -> dict[str, Any]
         "space": export_data.get("space", {}),
         "bounds": bounds,
         "center": center,
+        "analysis_anchor": analysis_anchor,
         "geometry": geometry_layers,
         "features": features,
         "tree_library": get_tree_library(),
@@ -287,6 +291,20 @@ def _build_summary(
 
 def _scene_geometry_items(items: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     return [_scene_geometry_item(item, kind, index) for index, item in enumerate(items, start=1)]
+
+
+def _analysis_anchor_from_buildings(buildings: list[dict[str, Any]], fallback: list[float]) -> list[float]:
+    if not buildings:
+        return fallback
+
+    points: list[list[float]] = []
+    for building in buildings:
+        points.extend(building.get("coordinates", []))
+
+    if not points:
+        return fallback
+
+    return _centroid(points)
 
 
 def _scene_geometry_item(item: dict[str, Any], kind: str, index: int) -> dict[str, Any]:

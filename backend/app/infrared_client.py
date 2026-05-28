@@ -104,6 +104,15 @@ class InfraredClient:
 
         return Location(latitude=latitude, longitude=longitude)
 
+    def _weather_station_identifier(self, station: Any) -> str | None:
+        if not isinstance(station, dict):
+            return None
+        for key in ("identifier", "uuid", "id"):
+            value = station.get(key)
+            if value:
+                return str(value)
+        return None
+
     def _serialize_grid(self, grid: Any) -> list[list[float | None]]:
         try:
             import numpy as np
@@ -165,21 +174,34 @@ class InfraredClient:
 
         return buildings.buildings, vegetation, ground_materials
 
-    def _weather_bundle(self, latitude: float, longitude: float, time_period: TimePeriodInput | None) -> tuple[str, Any, Any]:
+    def _weather_bundle(
+        self,
+        latitude: float,
+        longitude: float,
+        time_period: TimePeriodInput | None,
+        *,
+        weather_file_uuid: str | None = None,
+    ) -> tuple[str, Any, Any]:
         client = self._ensure_sdk()
         if client is None:
             return "", None, None
 
         tp = self._time_period(time_period)
-        stations = client.weather.get_weather_file_from_location(
-            lat=latitude,
-            lon=longitude,
-            radius=self.settings.weather_radius_km,
-        )
-        weather_uuid = stations[0]["uuid"] if stations else None
-        if weather_uuid is None:
+        weather_uuid = weather_file_uuid
+        if not weather_uuid:
+            stations = client.weather.get_weather_file_from_location(
+                lat=latitude,
+                lon=longitude,
+                radius=self.settings.weather_radius_km,
+            )
+            weather_uuid = self._weather_station_identifier(stations[0]) if stations else None
+
+        if not weather_uuid:
             return "", None, tp
+
         weather_data = client.weather.filter_weather_data(identifier=weather_uuid, time_period=tp)
+        if not weather_data:
+            return weather_uuid, None, tp
         return weather_uuid, weather_data, tp
 
     def _run_real_analysis(self, analysis_name: str, request: LiveAnalysisRequest) -> InfraredAnalysisResult | None:
@@ -240,7 +262,12 @@ class InfraredClient:
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
             return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "hours"))
 
-        weather_uuid, weather_data, tp = self._weather_bundle(latitude, longitude, request.time_period)
+        _weather_uuid, weather_data, tp = self._weather_bundle(
+            latitude,
+            longitude,
+            request.time_period,
+            weather_file_uuid=request.weather_file_uuid,
+        )
 
         if weather_data is None or tp is None:
             return None

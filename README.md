@@ -180,9 +180,30 @@ Usage notes:
 
 The backend is prepared for the Infrared SDK using:
 
-- `INFRARED_API_KEY` in backend environment variables only
+- `INFRARED_API_KEY` in `backend/.env` or the backend environment
 - a dedicated `infrared_client.py` adapter
 - mock JSON fallback for local development
+- the live UTCI endpoint at `POST /api/v1/analysis/live/thermal_comfort_index`
+
+For UTCI specifically, the live path currently needs:
+
+- an API key
+- a latitude / longitude pair
+- either a `weather_file_uuid` or a weather lookup radius
+- a `time_period` when you want something other than the default June daytime window
+- geometry data from the Rhino export so buildings, vegetation, and ground layers can be sent to Infrared
+
+The SDK methods already wired or inspected for this first pass are:
+
+- `weather.get_weather_file_from_location`
+- `weather.get_weather_file_from_identifier`
+- `weather.filter_weather_data`
+- `buildings.get_area`
+- `vegetation.get_area`
+- `ground_materials.get_area`
+- `run_area_and_wait`
+- `preview_area`
+- `merge_area_jobs`
 
 The frontend never receives the API key.
 

@@ -49,12 +49,12 @@ class TimeFrame(BaseModel):
 
 
 class TimePeriodInput(BaseModel):
-    start_month: int
-    start_day: int
-    start_hour: int
-    end_month: int
-    end_day: int
-    end_hour: int
+    start_month: int = Field(ge=1, le=12)
+    start_day: int = Field(ge=1, le=31)
+    start_hour: int = Field(ge=0, le=23)
+    end_month: int = Field(ge=1, le=12)
+    end_day: int = Field(ge=1, le=31)
+    end_hour: int = Field(ge=0, le=23)
 
 
 class LiveAnalysisRequest(BaseModel):

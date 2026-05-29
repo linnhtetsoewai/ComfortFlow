@@ -8,6 +8,7 @@ import TimeSlider from '../components/TimeSlider'
 import TreeROIPanel from '../components/TreeROIPanel'
 import ViewportScene from '../components/ViewportScene'
 import { useComfortDashboard } from '../hooks/useComfortDashboard'
+import { computeShadeCoverage } from '../utils/shading'
 
 const monthOptions = [
   { value: '1', label: 'Jan' },
@@ -52,7 +53,10 @@ export default function DashboardPage() {
   const [timeIndex, setTimeIndex] = useState(2)
   const [showAreas, setShowAreas] = useState(true)
   const [showTrees, setShowTrees] = useState(true)
-  const [showHeatmap, setShowHeatmap] = useState(true)
+  const [showAnalysisRadiusPreview, setShowAnalysisRadiusPreview] = useState(true)
+  const [showUtcHeatmap, setShowUtcHeatmap] = useState(true)
+  const [showShadeHeatmap, setShowShadeHeatmap] = useState(true)
+  const [shadeThreshold, setShadeThreshold] = useState(50)
   const [projectLocation, setProjectLocation] = useState(defaultLocation)
   const [pickedLocation, setPickedLocation] = useState(defaultLocation)
   const [locationModalOpen, setLocationModalOpen] = useState(false)
@@ -62,6 +66,7 @@ export default function DashboardPage() {
     loading: false,
     error: null,
     result: null,
+    analysisName: null,
   })
   const visibleRoute = useMemo(() => data?.route_preview.slice(0, 3) ?? [], [data?.route_preview])
 
@@ -72,6 +77,11 @@ export default function DashboardPage() {
   const currentFrame = data.time_frames[timeIndex] ?? data.time_frames[0]
   const liveGridRows = Array.isArray(liveState.result?.grid) ? liveState.result.grid.length : 0
   const liveGridCols = liveGridRows > 0 && Array.isArray(liveState.result?.grid?.[0]) ? liveState.result.grid[0].length : 0
+  const liveShadeCoverage = computeShadeCoverage(
+    liveState.result?.grid,
+    Number(liveState.result?.time_period_hours),
+    shadeThreshold,
+  )
   const getMonthLabel = (monthValue) => monthOptions.find((month) => month.value === monthValue)?.label ?? monthValue
   const selectedTimePeriodLabel = `${liveForm.start_day} ${getMonthLabel(liveForm.start_month)} ${liveForm.start_hour} ${liveForm.start_meridiem} to ${liveForm.end_day} ${getMonthLabel(liveForm.end_month)} ${liveForm.end_hour} ${liveForm.end_meridiem}`
 
@@ -139,18 +149,11 @@ export default function DashboardPage() {
     setLocationModalOpen(false)
   }
 
-  const runLiveUtcI = async (event) => {
-    event.preventDefault()
-
+  const buildLivePayload = () => {
     const latitude = Number.parseFloat(liveForm.latitude)
     const longitude = Number.parseFloat(liveForm.longitude)
     if (Number.isNaN(latitude) || Number.isNaN(longitude)) {
-      setLiveState({
-        loading: false,
-        error: new Error('Latitude and longitude must be valid numbers.'),
-        result: null,
-      })
-      return
+      return { error: new Error('Latitude and longitude must be valid numbers.') }
     }
 
     const weatherFileUuid = liveForm.weather_file_uuid.trim()
@@ -176,19 +179,44 @@ export default function DashboardPage() {
         end_hour: endHour24,
       },
     }
+    return { payload }
+  }
 
-    setLiveState({ loading: true, error: null, result: null })
+  const runLiveAnalysis = async (analysisName) => {
+    const { payload, error: buildError } = buildLivePayload()
+    if (buildError) {
+      setLiveState({
+        loading: false,
+        error: buildError,
+        result: null,
+        analysisName: null,
+      })
+      return
+    }
+
+    setLiveState({ loading: true, error: null, result: null, analysisName })
 
     try {
-      const result = await postLiveAnalysis('thermal_comfort_index', payload)
-      setLiveState({ loading: false, error: null, result })
+      const result = await postLiveAnalysis(analysisName, payload)
+      setLiveState({ loading: false, error: null, result, analysisName })
     } catch (err) {
       setLiveState({
         loading: false,
-        error: err instanceof Error ? err : new Error('Live UTCI analysis failed.'),
+        error: err instanceof Error ? err : new Error('Live analysis failed.'),
         result: null,
+        analysisName: null,
       })
     }
+  }
+
+  const runLiveUtcI = async (event) => {
+    event.preventDefault()
+    await runLiveAnalysis('thermal_comfort_index')
+  }
+
+  const runShadeAnalysis = async (event) => {
+    event.preventDefault()
+    await runLiveAnalysis('direct_sun_hours')
   }
 
   const applyRadius = () => {
@@ -224,16 +252,36 @@ export default function DashboardPage() {
 
           <SidebarSection title="Layers">
             <LayerToggles
-              layers={data.layers.map((l) => l.id === 'utci' ? { ...l, enabled: showHeatmap } : l)}
-              onToggle={(id) => { if (id === 'utci') setShowHeatmap((v) => !v) }}
+              layers={(data.layers ?? [])
+                .filter((layer) => !['walkways', 'trees', 'tree_roi'].includes(layer.id))
+                .map((layer) =>
+                  layer.id === 'utci'
+                    ? { ...layer, label: 'UTCI', enabled: showUtcHeatmap }
+                    : layer.id === 'shade'
+                      ? { ...layer, label: 'Direct Sun Hour', enabled: showShadeHeatmap }
+                    : layer,
+                )}
+              onToggle={(layerId) => {
+                if (layerId === 'utci') {
+                  setShowUtcHeatmap((current) => !current)
+                }
+                if (layerId === 'shade') {
+                  setShowShadeHeatmap((current) => !current)
+                }
+              }}
             />
           </SidebarSection>
 
           <SidebarSection title="Run Analysis">
             <form className="grid gap-3" onSubmit={runLiveUtcI}>
-              <button className="btn-p" type="submit" disabled={liveState.loading}>
-                {liveState.loading ? 'Running UTCI...' : 'Run Live UTCI'}
-              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button className="btn-p" type="submit" disabled={liveState.loading}>
+                  {liveState.loading && liveState.analysisName === 'thermal_comfort_index' ? 'Running UTCI...' : 'Run Live UTCI'}
+                </button>
+                <button className="btn-p" type="button" disabled={liveState.loading} onClick={runShadeAnalysis}>
+                  {liveState.loading && liveState.analysisName === 'direct_sun_hours' ? 'Running Direct Sun Hours...' : 'Run Direct Sun Hours'}
+                </button>
+              </div>
               <div style={{ marginTop: 2, fontSize: '.58rem', color: 'var(--muted)' }}>
                 Uses the Infrared SDK when the backend has `INFRARED_API_KEY` set.
               </div>
@@ -399,6 +447,28 @@ export default function DashboardPage() {
                 </div>
               </label>
 
+              <div className="analysis-block">
+                <div className="analysis-kicker">05 - Shade Threshold</div>
+                <div className="grid gap-2">
+                  <div className="flex items-center justify-between text-[0.62rem] font-semibold uppercase tracking-[0.14em] text-[var(--muted)]">
+                    <span>Shade at least</span>
+                    <span>{shadeThreshold}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="5"
+                    value={shadeThreshold}
+                    onChange={(event) => setShadeThreshold(Number.parseInt(event.target.value, 10))}
+                    className="w-full"
+                  />
+                  <div style={{ fontSize: '.58rem', color: 'var(--muted)' }}>
+                    Highlights cells shaded at least this share of the selected time period.
+                  </div>
+                </div>
+              </div>
+
               <label className="grid gap-1 text-[0.62rem] font-semibold uppercase tracking-[0.14em] text-[var(--muted)]">
                 <span>Weather File UUID</span>
                 <input
@@ -410,6 +480,38 @@ export default function DashboardPage() {
                 />
               </label>
 
+              <div className="analysis-toggle-list">
+                <label className="toggle-row">
+                  <span>Show Trees</span>
+                  <input
+                    type="checkbox"
+                    checked={showTrees}
+                    onChange={() => setShowTrees((value) => !value)}
+                    className="layer-checkbox"
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <span>Show Ground Plane and Grid</span>
+                  <input
+                    type="checkbox"
+                    checked={showAreas}
+                    onChange={() => setShowAreas((value) => !value)}
+                    className="layer-checkbox"
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <span>Show Analysis Radius Preview</span>
+                  <input
+                    type="checkbox"
+                    checked={showAnalysisRadiusPreview}
+                    onChange={() => setShowAnalysisRadiusPreview((value) => !value)}
+                    className="layer-checkbox"
+                  />
+                </label>
+              </div>
+
               {liveState.error ? (
                 <div className="rounded-xl border border-[var(--rborder)] bg-[var(--rl)] px-3 py-2 text-[0.64rem] text-[var(--red)]">
                   {liveState.error.message}
@@ -419,7 +521,7 @@ export default function DashboardPage() {
               {liveState.result ? (
                 <div className="rounded-xl border border-[var(--gborder)] bg-[var(--gl)] px-3 py-2 text-[0.64rem] text-[var(--text)]">
                   <div className="mb-2 font-semibold text-[0.67rem] uppercase tracking-[0.14em] text-[var(--green)]">
-                    UTCI result
+                    {liveState.analysisName === 'direct_sun_hours' ? 'Shade analysis result' : 'UTCI result'}
                   </div>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
@@ -449,6 +551,36 @@ export default function DashboardPage() {
                       <div className="font-semibold">{liveState.result.cell_size_m ? liveState.result.cell_size_m.toFixed(4) : 'n/a'}</div>
                     </div>
                   </div>
+                  {liveState.analysisName === 'direct_sun_hours' ? (
+                    <div className="mt-3 grid gap-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <div className="text-[0.56rem] uppercase tracking-[0.12em] text-[var(--muted)]">Threshold</div>
+                          <div className="font-semibold">Shade ≥ {shadeThreshold}%</div>
+                        </div>
+                        <div>
+                          <div className="text-[0.56rem] uppercase tracking-[0.12em] text-[var(--muted)]">Coverage</div>
+                          <div className="font-semibold">
+                            {liveShadeCoverage ? `${liveShadeCoverage.siteShadedPercentage.toFixed(1)}%` : 'n/a'}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <div className="text-[0.56rem] uppercase tracking-[0.12em] text-[var(--muted)]">Mean Shade</div>
+                          <div className="font-semibold">
+                            {liveShadeCoverage ? `${liveShadeCoverage.meanShadePercentage.toFixed(1)}%` : 'n/a'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[0.56rem] uppercase tracking-[0.12em] text-[var(--muted)]">Covered Cells</div>
+                          <div className="font-semibold">
+                            {liveShadeCoverage ? `${liveShadeCoverage.coveredCells}/${liveShadeCoverage.validCells}` : 'n/a'}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </form>
@@ -477,10 +609,14 @@ export default function DashboardPage() {
           treeRoi={data.tree_roi}
           scene={data.scene}
           liveUtcResult={liveState.result}
-          showHeatmap={showHeatmap}
+          liveAnalysisName={liveState.analysisName}
+          shadeThreshold={shadeThreshold}
+          showUtcHeatmap={showUtcHeatmap}
+          showShadeHeatmap={showShadeHeatmap}
           simulationRadiusM={Number.parseFloat(radiusDraft)}
           showAreas={showAreas}
           showTrees={showTrees}
+          showAnalysisRadiusPreview={showAnalysisRadiusPreview}
         />
       </div>
 

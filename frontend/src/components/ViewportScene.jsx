@@ -1,6 +1,7 @@
 ﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { comfortClassPalette } from '../data/comfortMock'
+import { computeShadeCoverage } from '../utils/shading'
 
 const views = {
   persp: { theta: 0.68, phi: 0.72, r: 240, target: new THREE.Vector3(0, 10, 0) },
@@ -10,12 +11,87 @@ const views = {
   right: { theta: Math.PI / 2, phi: 0.72, r: 260, target: new THREE.Vector3(0, 10, 0) },
 }
 
+const DEBUG_HEATMAP_CORNERS = false
+const DEBUG_HEATMAP_CELL_PX = 20
+const DEBUG_HEATMAP_GUTTER_PX = 28
+
 function hexToThree(hex) {
   return new THREE.Color(hex)
 }
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value))
+}
+
+function sampleGridCell(grid, row, col, { transpose = false, flipY = true } = {}) {
+  if (!Array.isArray(grid) || !grid.length) return null
+  const sourceRowIndex = transpose ? col : row
+  const sourceColIndex = transpose ? row : col
+  const effectiveRowIndex = flipY ? (grid.length - 1 - sourceRowIndex) : sourceRowIndex
+  const sourceRow = grid[effectiveRowIndex]
+  if (!Array.isArray(sourceRow)) return null
+  return sourceRow[sourceColIndex] ?? null
+}
+
+function flipGridVertical(grid) {
+  if (!Array.isArray(grid) || !grid.length) return []
+
+  const rows = grid.length
+  const cols = Math.max(...grid.map((row) => (Array.isArray(row) ? row.length : 0)))
+  if (!rows || !cols) return []
+
+  return Array.from({ length: rows }, (_, row) => (
+    Array.from({ length: cols }, (_, col) => {
+      const rowValues = grid[rows - 1 - row]
+      if (!Array.isArray(rowValues)) return null
+      return rowValues[col] ?? null
+    })
+  ))
+}
+
+function createHeatmapCanvas(rows, cols) {
+  const cellPx = DEBUG_HEATMAP_CORNERS ? DEBUG_HEATMAP_CELL_PX : 1
+  const gutterPx = DEBUG_HEATMAP_CORNERS ? DEBUG_HEATMAP_GUTTER_PX : 0
+  const canvas = document.createElement('canvas')
+  canvas.width = gutterPx + cols * cellPx
+  canvas.height = gutterPx + rows * cellPx
+  const context = canvas.getContext('2d')
+  return { canvas, context, cellPx, gutterPx }
+}
+
+function paintHeatmapCorners(context, rows, cols, cellPx, gutterPx) {
+  if (!DEBUG_HEATMAP_CORNERS || !context || !gutterPx) return
+
+  const width = gutterPx + cols * cellPx
+  const height = gutterPx + rows * cellPx
+
+  context.save()
+  context.fillStyle = 'rgba(15, 23, 42, 0.88)'
+  context.fillRect(0, 0, width, gutterPx)
+  context.fillRect(0, 0, gutterPx, height)
+
+  const labelWidth = Math.max(28, cellPx * 1.15)
+  const labelHeight = Math.max(18, cellPx * 0.8)
+  const pad = 6
+  const drawLabel = (text, x, y, align = 'center') => {
+    const boxX = align === 'right' ? x - labelWidth : x
+    context.fillStyle = 'rgba(15, 23, 42, 0.96)'
+    context.fillRect(boxX, y, labelWidth, labelHeight)
+    context.strokeStyle = 'rgba(255, 255, 255, 0.9)'
+    context.lineWidth = 1
+    context.strokeRect(boxX + 0.5, y + 0.5, labelWidth - 1, labelHeight - 1)
+    context.fillStyle = '#f8fafc'
+    context.font = `${Math.max(10, Math.floor(cellPx * 0.5))}px monospace`
+    context.textAlign = 'center'
+    context.textBaseline = 'middle'
+    context.fillText(text, boxX + labelWidth / 2, y + labelHeight / 2)
+  }
+
+  drawLabel('TL', gutterPx + pad, gutterPx + pad, 'left')
+  drawLabel('TR', width - gutterPx - pad - labelWidth, gutterPx + pad, 'right')
+  drawLabel('BL', gutterPx + pad, height - gutterPx - pad - labelHeight, 'left')
+  drawLabel('BR', width - gutterPx - pad - labelWidth, height - gutterPx - pad - labelHeight, 'right')
+  context.restore()
 }
 
 function disposeObject3D(object) {
@@ -86,35 +162,88 @@ function buildHeatmapTexture(grid, minValue, maxValue) {
     return null
   }
 
-  const rows = grid.length
-  const cols = Math.max(...grid.map((row) => (Array.isArray(row) ? row.length : 0)))
+  const renderGrid = flipGridVertical(grid)
+  const rows = renderGrid.length
+  const cols = Math.max(...renderGrid.map((row) => (Array.isArray(row) ? row.length : 0)))
   if (!rows || !cols) return null
 
   const range = Math.max((Number.isFinite(maxValue) ? maxValue : 0) - (Number.isFinite(minValue) ? minValue : 0), 0.0001)
-  const canvas = document.createElement('canvas')
-  canvas.width = cols
-  canvas.height = rows
-  const context = canvas.getContext('2d')
+  const { canvas, context, cellPx, gutterPx } = createHeatmapCanvas(rows, cols)
   if (!context) return null
 
-  const image = context.createImageData(cols, rows)
   for (let row = 0; row < rows; row += 1) {
     for (let col = 0; col < cols; col += 1) {
-      const pixelIndex = (row * cols + col) * 4
-      const sourceRow = grid[rows - 1 - row] || []
-      const rawValue = sourceRow[col]
+      const rawValue = renderGrid[row]?.[col] ?? null
       const normalized = rawValue == null || Number.isNaN(rawValue)
         ? 0
         : clamp((rawValue - minValue) / range, 0, 1)
       const [r, g, b] = sampleHeatmapColor(normalized)
-      image.data[pixelIndex] = r
-      image.data[pixelIndex + 1] = g
-      image.data[pixelIndex + 2] = b
-      image.data[pixelIndex + 3] = 255
+      const x = gutterPx + col * cellPx
+      const y = gutterPx + row * cellPx
+      context.fillStyle = `rgb(${r}, ${g}, ${b})`
+      context.fillRect(x, y, cellPx, cellPx)
     }
   }
 
-  context.putImageData(image, 0, 0)
+  paintHeatmapCorners(context, rows, cols, cellPx, gutterPx)
+
+  const texture = new THREE.CanvasTexture(canvas)
+  texture.colorSpace = THREE.SRGBColorSpace
+  texture.minFilter = THREE.NearestFilter
+  texture.magFilter = THREE.NearestFilter
+  texture.generateMipmaps = false
+  texture.needsUpdate = true
+  return texture
+}
+
+function sampleShadeOverlayColor(shadeFraction, threshold) {
+  const safeThreshold = clamp(threshold, 0.05, 0.95)
+  if (shadeFraction >= safeThreshold) {
+    const localT = clamp((shadeFraction - safeThreshold) / Math.max(1 - safeThreshold, 0.0001), 0, 1)
+    const lower = new THREE.Color('#bbf7d0')
+    const upper = new THREE.Color('#166534')
+    return lower.lerp(upper, localT)
+  }
+
+  const localT = clamp(shadeFraction / Math.max(safeThreshold, 0.0001), 0, 1)
+  const lower = new THREE.Color('#fee2e2')
+  const upper = new THREE.Color('#f97316')
+  return lower.lerp(upper, localT)
+}
+
+function buildShadeThresholdTexture(grid, periodHours, thresholdPercent) {
+  if (!Array.isArray(grid) || !grid.length || !Array.isArray(grid[0]) || !grid[0].length) {
+    return null
+  }
+  if (!Number.isFinite(periodHours) || periodHours <= 0) {
+    return null
+  }
+
+  const renderGrid = flipGridVertical(grid)
+  const rows = renderGrid.length
+  const cols = Math.max(...renderGrid.map((row) => (Array.isArray(row) ? row.length : 0)))
+  if (!rows || !cols) return null
+
+  const threshold = clamp((Number.isFinite(thresholdPercent) ? thresholdPercent : 50) / 100, 0, 1)
+  const { canvas, context, cellPx, gutterPx } = createHeatmapCanvas(rows, cols)
+  if (!context) return null
+
+  for (let row = 0; row < rows; row += 1) {
+    for (let col = 0; col < cols; col += 1) {
+      const rawValue = renderGrid[row]?.[col] ?? null
+      const hours = rawValue == null || Number.isNaN(rawValue) ? null : Number(rawValue)
+      const shadeFraction = hours == null || !Number.isFinite(hours)
+        ? 0
+        : clamp(1 - hours / periodHours, 0, 1)
+      const color = sampleShadeOverlayColor(shadeFraction, threshold)
+      const x = gutterPx + col * cellPx
+      const y = gutterPx + row * cellPx
+      context.fillStyle = `rgb(${Math.round(color.r * 255)}, ${Math.round(color.g * 255)}, ${Math.round(color.b * 255)})`
+      context.fillRect(x, y, cellPx, cellPx)
+    }
+  }
+
+  paintHeatmapCorners(context, rows, cols, cellPx, gutterPx)
 
   const texture = new THREE.CanvasTexture(canvas)
   texture.colorSpace = THREE.SRGBColorSpace
@@ -137,15 +266,18 @@ function getHeatmapMetrics(liveUtcResult, bounds, renderScale, fallbackFootprint
       ? liveUtcResult.grid[0].length
       : 0
 
-  const footprintSideM = Number.isFinite(liveUtcResult?.grid_span_m) && liveUtcResult.grid_span_m > 0
+  const fallbackSideM = Number.isFinite(fallbackFootprintSideM) && fallbackFootprintSideM > 0
+    ? fallbackFootprintSideM
+    : null
+  const resultSideM = Number.isFinite(liveUtcResult?.grid_span_m) && liveUtcResult.grid_span_m > 0
     ? liveUtcResult.grid_span_m
     : Number.isFinite(liveUtcResult?.footprint_side_m) && liveUtcResult.footprint_side_m > 0
       ? liveUtcResult.footprint_side_m
       : Number.isFinite(liveUtcResult?.scene_radius_m) && liveUtcResult.scene_radius_m > 0
         ? liveUtcResult.scene_radius_m * 2
-        : Number.isFinite(fallbackFootprintSideM) && fallbackFootprintSideM > 0
-          ? fallbackFootprintSideM
-          : null
+        : null
+
+  const footprintSideM = fallbackSideM ?? resultSideM
 
   const cellsAcross = Math.max(gridRows, gridCols, 0)
   const cellSizeM = footprintSideM && cellsAcross > 0 ? footprintSideM / cellsAcross : null
@@ -182,6 +314,13 @@ function getAnalysisAnchor(sceneData, bounds) {
 }
 
 function getFootprintAnchor(sceneData, bounds) {
+  if (bounds?.min && bounds?.max) {
+    return [
+      (bounds.min[0] + bounds.max[0]) / 2,
+      (bounds.min[1] + bounds.max[1]) / 2,
+      (bounds.min[2] + bounds.max[2]) / 2,
+    ]
+  }
   if (Array.isArray(sceneData?.center) && sceneData.center.length >= 3) {
     return sceneData.center
   }
@@ -555,14 +694,21 @@ export default function ViewportScene({
   treeRoi,
   scene: sceneData,
   liveUtcResult,
-  showHeatmap = true,
+  liveAnalysisName,
+  shadeThreshold = 50,
+  showUtcHeatmap = true,
+  showShadeHeatmap = true,
   simulationRadiusM,
   showAreas = true,
   showTrees = true,
+  showAnalysisRadiusPreview = true,
 }) {
   const mountRef = useRef(null)
   const rendererRef = useRef(null)
   const cameraRef = useRef(null)
+  const groundRef = useRef(null)
+  const gridRef = useRef(null)
+  const radiusPreviewRef = useRef(null)
   const treeGroupRef = useRef(null)
   const areaGroupRef = useRef(null)
   const sphRef = useRef({ theta: 0.68, phi: 0.72, r: 240 })
@@ -575,6 +721,9 @@ export default function ViewportScene({
   const pointerRef = useRef({ x: 0, y: 0, moved: false })
   const [viewMode, setViewMode] = useState('persp')
   const [selectedInfo, setSelectedInfo] = useState(null)
+  const [infoOpen, setInfoOpen] = useState(true)
+  const [resultsOpen, setResultsOpen] = useState(true)
+  const [treeOpen, setTreeOpen] = useState(true)
 
   const sampleByFeature = useMemo(
     () => new Map(comfortSamples.map((sample) => [sample.feature_id, sample])),
@@ -595,10 +744,36 @@ export default function ViewportScene({
     () => getHeatmapMetrics(liveUtcResult, bounds, renderScale, previewRadius),
     [bounds, liveUtcResult, previewRadius, renderScale],
   )
+  const exportFrameSizeWorld = useMemo(() => {
+    if (!exportMode || !bounds) return 280
+
+    const sceneSpanWorld = Math.max(
+      bounds.max[0] - bounds.min[0],
+      bounds.max[1] - bounds.min[1],
+    ) * renderScale
+    const heatmapSpanWorld = liveUtcResult && Number.isFinite(heatmapMetrics.heatmapSizeWorld)
+      ? heatmapMetrics.heatmapSizeWorld
+      : 0
+
+    return Math.max(280, sceneSpanWorld, heatmapSpanWorld)
+  }, [bounds, exportMode, heatmapMetrics.heatmapSizeWorld, liveUtcResult, renderScale])
+  const liveShadeMetrics = useMemo(
+    () => (
+      liveAnalysisName === 'direct_sun_hours'
+        ? computeShadeCoverage(liveUtcResult?.grid, Number(liveUtcResult?.time_period_hours), shadeThreshold)
+        : null
+    ),
+    [liveAnalysisName, liveUtcResult?.grid, liveUtcResult?.time_period_hours, shadeThreshold],
+  )
   const heatmapTexture = useMemo(() => {
-    if (!liveUtcResult || !showHeatmap) return null
+    if (!liveUtcResult) return null
+    if (liveAnalysisName === 'direct_sun_hours') {
+      if (!showShadeHeatmap) return null
+      return buildShadeThresholdTexture(liveUtcResult.grid, Number(liveUtcResult.time_period_hours), shadeThreshold)
+    }
+    if (!showUtcHeatmap) return null
     return buildHeatmapTexture(liveUtcResult.grid, liveUtcResult.min, liveUtcResult.max)
-  }, [liveUtcResult, showHeatmap])
+  }, [liveAnalysisName, liveUtcResult, shadeThreshold, showShadeHeatmap, showUtcHeatmap])
 
   const updateCamera = useCallback(() => {
     const camera = cameraRef.current
@@ -640,10 +815,19 @@ export default function ViewportScene({
   }, [showTrees])
 
   useEffect(() => {
-    if (areaGroupRef.current) {
-      areaGroupRef.current.visible = showAreas
+    if (groundRef.current) {
+      groundRef.current.visible = showAreas
+    }
+    if (gridRef.current) {
+      gridRef.current.visible = showAreas
     }
   }, [showAreas])
+
+  useEffect(() => {
+    if (radiusPreviewRef.current) {
+      radiusPreviewRef.current.visible = showAnalysisRadiusPreview
+    }
+  }, [showAnalysisRadiusPreview])
 
   const focusSelected = useCallback(() => {
     const selected = selectedObjectRef.current
@@ -719,9 +903,7 @@ export default function ViewportScene({
     scene.fog = new THREE.Fog(exportMode ? 0xe6edf5 : 0xe4eaf4, 800, 2600)
 
     const initialAspect = mount.clientWidth / Math.max(mount.clientHeight, 1)
-    const orthoHeight = exportMode && bounds
-      ? Math.max(280, Math.max(bounds.max[0] - bounds.min[0], bounds.max[1] - bounds.min[1]) * renderScale * 1.2)
-      : 280
+    const orthoHeight = exportMode ? exportFrameSizeWorld * 1.2 : 280
     const camera = exportMode
       ? new THREE.OrthographicCamera(
         (-orthoHeight * initialAspect) / 2,
@@ -765,19 +947,23 @@ export default function ViewportScene({
     scene.add(sunLight)
     scene.add(sunLight.target)
 
-    const groundSize = exportMode && bounds ? Math.max(bounds.max[0] - bounds.min[0], bounds.max[1] - bounds.min[1]) * renderScale * 1.4 : 2000
+    const groundSize = exportMode ? exportFrameSizeWorld * 1.4 : 2000
     const ground = new THREE.Mesh(
       new THREE.PlaneGeometry(groundSize, groundSize).rotateX(-Math.PI / 2),
       new THREE.MeshStandardMaterial({ color: exportMode ? 0xd7e2d7 : 0xb8bfc8, roughness: 0.96, metalness: 0 }),
     )
     ground.receiveShadow = true
     ground.position.y = -0.05
+    ground.visible = showAreas
+    groundRef.current = ground
     scene.add(ground)
 
     const grid = new THREE.GridHelper(groundSize, exportMode ? 28 : 24, 0xd1d8e4, 0xc7cfdb)
     grid.position.y = 0.01
     grid.material.transparent = true
     grid.material.opacity = 0.22
+    grid.visible = showAreas
+    gridRef.current = grid
     scene.add(grid)
 
     let heatmapPlane = null
@@ -798,7 +984,10 @@ export default function ViewportScene({
         new THREE.PlaneGeometry(heatmapSize, heatmapSize).rotateX(-Math.PI / 2),
         heatmapMaterial,
       )
-      heatmapPlane.rotation.y = Math.PI
+      // The export scene is mirrored on X via mapExportPoint, so the heatmap
+      // needs a horizontal flip to stay aligned with the rest of the geometry
+      // while preserving its north-up orientation.
+      heatmapPlane.scale.x = -1
       heatmapPlane.position.x = heatmapAnchor.x
       heatmapPlane.position.z = heatmapAnchor.z
       heatmapPlane.position.y = 0.14
@@ -814,6 +1003,8 @@ export default function ViewportScene({
       const previewAnchor = mapExportPoint(footprintAnchor, bounds, renderScale)
       radiusPreview.position.x = previewAnchor.x
       radiusPreview.position.z = previewAnchor.z
+      radiusPreview.visible = showAnalysisRadiusPreview
+      radiusPreviewRef.current = radiusPreview
       scene.add(radiusPreview)
     }
 
@@ -1001,6 +1192,8 @@ export default function ViewportScene({
 
     const projectOverlay = () => {
       if (!overlayText) return
+      overlayText.innerHTML = ''
+      return
       const rect = mount.getBoundingClientRect()
       const camera = cameraRef.current
       const overlayFeatures = exportMode && sceneData?.features?.length ? sceneData.features : visibleFeatures
@@ -1043,9 +1236,7 @@ export default function ViewportScene({
       renderer.setSize(width, height)
       if (camera.isOrthographicCamera) {
         const aspect = width / Math.max(height, 1)
-        const orthoHeight = exportMode && bounds
-          ? Math.max(280, Math.max(bounds.max[0] - bounds.min[0], bounds.max[1] - bounds.min[1]) * renderScale * 1.2)
-          : 280
+        const orthoHeight = exportMode ? exportFrameSizeWorld * 1.2 : 280
         camera.left = (-orthoHeight * aspect) / 2
         camera.right = (orthoHeight * aspect) / 2
         camera.top = orthoHeight / 2
@@ -1190,7 +1381,7 @@ export default function ViewportScene({
       : { theta: views.persp.theta, phi: views.persp.phi, r: views.persp.r }
     targetRef.current.copy(exportMode ? views.iso.target : views.persp.target)
     if (exportMode && camera.isOrthographicCamera) {
-      camera.zoom = 1.05
+      camera.zoom = 1
       camera.updateProjectionMatrix()
     }
     setViewMode(exportMode ? 'iso' : 'persp')
@@ -1217,10 +1408,13 @@ export default function ViewportScene({
       if (renderer.domElement.parentNode === mount) {
         mount.removeChild(renderer.domElement)
       }
+      groundRef.current = null
+      gridRef.current = null
+      radiusPreviewRef.current = null
       treeGroupRef.current = null
       areaGroupRef.current = null
     }
-  }, [bounds, cameraLimits.maxRadius, cameraLimits.minRadius, cameraLimits.panScale, clearSelection, exportMode, focusSelected, heatmapMetrics, heatmapTexture, previewRadius, renderScale, sceneData, sampleByFeature, setSelectedObject, treeRoi, updateCamera, visibleFeatures])
+    }, [bounds, cameraLimits.maxRadius, cameraLimits.minRadius, cameraLimits.panScale, clearSelection, exportFrameSizeWorld, exportMode, focusSelected, heatmapMetrics, heatmapTexture, previewRadius, renderScale, sceneData, sampleByFeature, setSelectedObject, treeRoi, updateCamera, visibleFeatures])
 
   return (
     <div className="viewport-shell">
@@ -1236,73 +1430,80 @@ export default function ViewportScene({
       <div className="fp legend" id="legendPanel">
         <div className="lt">Legend</div>
         <div className="legend-list">
-          {Object.values(comfortClassPalette).map((item) => (
-            <div className="lr" key={item.label}>
-              <div className="lsw" style={{ background: item.color, border: '1px solid rgba(0,0,0,.08)' }} />
-              <span>{item.label}</span>
-            </div>
-          ))}
-          {heatmapTexture ? (
-            <div className="lr">
-              <div
-                className="lsw"
-                style={{
-                  background: 'linear-gradient(90deg, #1d4ed8 0%, #38bdf8 25%, #86efac 45%, #fde68a 62%, #fb923c 80%, #ef4444 100%)',
-                  border: '1px solid rgba(0,0,0,.08)',
-                  width: 36,
-                }}
-              />
-              <span>UTCI Heatmap</span>
-            </div>
-          ) : null}
+          <div className="lr"><div className="lsw" style={{ background: '#bad8ee', border: '1px solid #cfe3f5' }} />Context Buildings</div>
+          <div className="lr"><div className="lsw" style={{ background: '#22c55e' }} />Tree Canopy</div>
         </div>
-        <div className="lr"><div className="lsw" style={{ background: '#bad8ee', border: '1px solid #cfe3f5' }} />Context Buildings</div>
-        <div className="lr"><div className="lsw" style={{ background: '#22c55e' }} />Tree Canopy</div>
       </div>
 
       <div className="right-panel" id="rightPanel">
         <div className="info-panel">
-          <div className="ipt" onClick={() => {}}>
+          <button className="ipt" type="button" onClick={() => setInfoOpen((value) => !value)}>
             <span>Information</span>
-            <span className="sv-chevron">v</span>
-          </div>
-          <div className="sec-body">
-            <div className="ipr"><span>Nearest place</span><span className="ipv">{cityName}</span></div>
-            <div className="ipr"><span>Date</span><span className="ipv">{timeLabel}</span></div>
-            <div className="ipr"><span>Scenario</span><span className="ipv">{summary.peak_heat_trap}</span></div>
-            <div className="ipr"><span>Selected</span><span className="ipv">{selectedInfo?.label ?? 'None'}</span></div>
-            <div className="ipr"><span>Type</span><span className="ipv">{selectedInfo?.kind ?? '---'}</span></div>
-          </div>
+            <span className="sv-chevron">{infoOpen ? '▾' : '▸'}</span>
+          </button>
+          {infoOpen ? (
+            <div className="sec-body">
+              <div className="ipr"><span>Nearest place</span><span className="ipv">{cityName}</span></div>
+              <div className="ipr"><span>Date</span><span className="ipv">{timeLabel}</span></div>
+              <div className="ipr"><span>Scenario</span><span className="ipv">{summary.peak_heat_trap}</span></div>
+              <div className="ipr"><span>Selected</span><span className="ipv">{selectedInfo?.label ?? 'None'}</span></div>
+              <div className="ipr"><span>Type</span><span className="ipv">{selectedInfo?.kind ?? '---'}</span></div>
+            </div>
+          ) : null}
         </div>
 
         <div className="results-panel">
-          <div className="rp-title">
+          <button className="rp-title" type="button" onClick={() => setResultsOpen((value) => !value)}>
             <span>Comfort Results</span>
-            <span className="sv-chevron">v</span>
-          </div>
-          <div className="sec-body">
-            {comfortSamples.map((sample) => (
-              <div
-                className={`rcc ${sample.classification === 'Heat Trap' || sample.classification === 'Wind Discomfort Zone' || sample.classification === 'False Shade' ? 'fail' : 'pass'}`}
-                key={sample.feature_id}
-              >
-                <div className="rcc-hd">
-                  <div className="rcc-nm">{sample.feature_id}</div>
-                  <div className={`rcc-badge ${sample.classification === 'Heat Trap' || sample.classification === 'Wind Discomfort Zone' || sample.classification === 'False Shade' ? 'fail' : 'pass'}`}>
-                    {sample.classification}
+            <span className="sv-chevron">{resultsOpen ? '▾' : '▸'}</span>
+          </button>
+          {resultsOpen ? (
+            <div className="sec-body">
+              {liveAnalysisName === 'direct_sun_hours' && liveShadeMetrics ? (
+                <div className="rcc pass" style={{ marginBottom: 12 }}>
+                  <div className="rcc-hd">
+                    <div className="rcc-nm">Shade Coverage</div>
+                    <div className="rcc-badge pass">{shadeThreshold}% threshold</div>
+                  </div>
+                  <div className="rcc-pct">{liveShadeMetrics.siteShadedPercentage.toFixed(1)}%</div>
+                  <div className="rcc-bar-bg">
+                    <div
+                      className="rcc-bar"
+                      style={{
+                        width: `${Math.round(liveShadeMetrics.siteShadedPercentage)}%`,
+                        background: '#22c55e',
+                      }}
+                    />
+                  </div>
+                  <div className="rcc-stats">
+                    <span>Mean shade {liveShadeMetrics.meanShadePercentage.toFixed(1)}%</span>
+                    <span>{liveShadeMetrics.coveredCells}/{liveShadeMetrics.validCells} cells</span>
                   </div>
                 </div>
-                <div className="rcc-pct">{Math.round(sample.comfort_flow_index * 100)}%</div>
-                <div className="rcc-bar-bg">
-                  <div className="rcc-bar" style={{ width: `${Math.round(sample.comfort_flow_index * 100)}%`, background: comfortClassPalette[sample.classification]?.color ?? '#7dd3fc' }} />
+              ) : null}
+              {comfortSamples.map((sample) => (
+                <div
+                  className={`rcc ${sample.classification === 'Heat Trap' || sample.classification === 'Wind Discomfort Zone' || sample.classification === 'False Shade' ? 'fail' : 'pass'}`}
+                  key={sample.feature_id}
+                >
+                  <div className="rcc-hd">
+                    <div className="rcc-nm">{sample.feature_id}</div>
+                    <div className={`rcc-badge ${sample.classification === 'Heat Trap' || sample.classification === 'Wind Discomfort Zone' || sample.classification === 'False Shade' ? 'fail' : 'pass'}`}>
+                      {sample.classification}
+                    </div>
+                  </div>
+                  <div className="rcc-pct">{Math.round(sample.comfort_flow_index * 100)}%</div>
+                  <div className="rcc-bar-bg">
+                    <div className="rcc-bar" style={{ width: `${Math.round(sample.comfort_flow_index * 100)}%`, background: comfortClassPalette[sample.classification]?.color ?? '#7dd3fc' }} />
+                  </div>
+                  <div className="rcc-stats">
+                    <span>UTCI {sample.utci.toFixed(1)} C</span>
+                    <span>SVF {sample.svf.toFixed(2)}</span>
+                  </div>
                 </div>
-                <div className="rcc-stats">
-                  <span>UTCI {sample.utci.toFixed(1)} C</span>
-                  <span>SVF {sample.svf.toFixed(2)}</span>
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          ) : null}
         </div>
 
 
@@ -1317,23 +1518,24 @@ export default function ViewportScene({
         </div>
 
         <div className="tree-stats-panel">
-          <div className="ts-title">
+          <button className="ts-title" type="button" onClick={() => setTreeOpen((value) => !value)}>
             <span>Tree ROI</span>
-            <span className="sv-chevron">v</span>
-          </div>
-          <div className="sec-body">
-            {treeRoi.map((tree) => (
-              <div className="tree-info" key={tree.zone_id}>
-                <div className="tree-sel-name">{tree.label}</div>
-                <div>ROI score: {tree.thermal_roi_score.toFixed(2)}</div>
-                <div>UTCI reduction: {tree.utci_reduction_c.toFixed(1)} C</div>
-              </div>
-            ))}
-          </div>
+            <span className="sv-chevron">{treeOpen ? '▾' : '▸'}</span>
+          </button>
+          {treeOpen ? (
+            <div className="sec-body">
+              {treeRoi.map((tree) => (
+                <div className="tree-info" key={tree.zone_id}>
+                  <div className="tree-sel-name">{tree.label}</div>
+                  <div>ROI score: {tree.thermal_roi_score.toFixed(2)}</div>
+                  <div>UTCI reduction: {tree.utci_reduction_c.toFixed(1)} C</div>
+                </div>
+              ))}
+            </div>
+          ) : null}
         </div>
       </div>
 
-      <div className="chtip">Middle-drag: orbit - Right-drag: pan - Scroll: zoom - View buttons: preset camera - Export: PNG</div>
     </div>
   )
 }

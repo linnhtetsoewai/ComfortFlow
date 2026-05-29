@@ -40,3 +40,7 @@ export async function fetchAnalysis(name) {
 export async function postLiveAnalysis(name, payload) {
   return post(`/analysis/live/${name}`, payload)
 }
+
+export async function postNotebookUtciAnalysis(payload) {
+  return post('/analysis/live/thermal_comfort_index_notebook', payload)
+}

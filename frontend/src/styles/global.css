@@ -259,6 +259,47 @@ body {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8);
 }
 
+.analysis-toggle-list {
+  display: grid;
+  gap: 6px;
+  padding: 2px 0 4px;
+}
+
+.toggle-row {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.layer-checkbox {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+  border-radius: 4px;
+}
+
+.toggle-row:hover .layer-checkbox {
+  filter: saturate(1.05);
+}
+
+.toggle-row:focus-within {
+  outline: 2px solid rgba(59, 130, 246, 0.18);
+  outline-offset: 2px;
+}
+
 .analysis-kicker {
   font-family: 'Syne', sans-serif;
   font-size: 0.58rem;

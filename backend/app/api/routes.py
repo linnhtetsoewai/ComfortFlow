@@ -54,6 +54,24 @@ def analysis(
     return handler().payload
 
 
+@router.post("/analysis/live/thermal_comfort_index_notebook")
+def live_utci_notebook_analysis(
+    request: LiveAnalysisRequest,
+    client: InfraredClient = Depends(get_infrared_client),
+) -> dict:
+    result = client.run_utci_notebook_analysis(request)
+    return result.payload
+
+
+@router.post("/analysis/live/direct_sun_hours")
+def live_direct_sun_hours_analysis(
+    request: LiveAnalysisRequest,
+    client: InfraredClient = Depends(get_infrared_client),
+) -> dict:
+    result = client.direct_sun_hours_analysis(request)
+    return result.payload
+
+
 @router.post("/analysis/live/{analysis_name}")
 def live_analysis(
     analysis_name: str,

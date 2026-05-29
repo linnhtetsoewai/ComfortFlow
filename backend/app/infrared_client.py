@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from math import cos, radians, sin
 from pathlib import Path
 from typing import Any
 
 import json
 import logging
+import time
 
 from app.config import Settings
 from app.models.comfort import LiveAnalysisRequest, TimePeriodInput
@@ -48,14 +50,48 @@ class InfraredClient:
             "solar_radiation": "comfort_samples",
             "sky_view_factors": "features",
         }.get(analysis_name, "comfort_samples")
+        results = self._mock_data.get(feature_key, [])
+        payload = {
+            "analysis_name": analysis_name,
+            "feature_key": feature_key,
+            "results": results,
+        }
+        if analysis_name in {"direct_sun_hours", "daylight_availability"}:
+            site_shade_fraction = self._mock_shade_fraction(results)
+            payload["site_shade_fraction"] = site_shade_fraction
+            payload["site_shade_percentage"] = round(site_shade_fraction * 100.0, 1) if site_shade_fraction is not None else None
+            time_period_hours = self._time_period_hours(None) or 704.0
+            mean_shade = site_shade_fraction if site_shade_fraction is not None else 0.5
+            grid: list[list[float]] = []
+            for row in range(10):
+                grid_row: list[float] = []
+                for col in range(10):
+                    normalized = ((row - 4.5) ** 2 + (col - 4.5) ** 2) / 40.5
+                    shade = max(0.0, min(1.0, mean_shade + 0.14 - normalized * 0.28))
+                    grid_row.append(round(time_period_hours * (1.0 - shade), 2))
+                grid.append(grid_row)
+            min_value = min(min(row) for row in grid)
+            max_value = max(max(row) for row in grid)
+            payload.update(
+                {
+                    "unit": "hours",
+                    "grid": grid,
+                    "grid_rows": len(grid),
+                    "grid_cols": len(grid[0]) if grid else 0,
+                    "grid_shape": [len(grid), len(grid[0]) if grid else 0],
+                    "min": min_value,
+                    "max": max_value,
+                    "min_legend": min_value,
+                    "max_legend": max_value,
+                    "time_period_hours": time_period_hours,
+                    "grid_span_m": 500.0,
+                    "footprint_side_m": 500.0,
+                }
+            )
         return InfraredAnalysisResult(
             analysis_name=analysis_name,
             source="mock-json",
-            payload={
-                "analysis_name": analysis_name,
-                "feature_key": feature_key,
-                "results": self._mock_data.get(feature_key, []),
-            },
+            payload=payload,
         )
 
     def _ensure_sdk(self) -> Any:
@@ -135,6 +171,42 @@ class InfraredClient:
 
     def _scene_polygon(self, latitude: float, longitude: float, radius_m: float) -> dict[str, Any]:
         return self._square_polygon(latitude, longitude, radius_m)
+
+    def _scene_footprint_polygon(
+        self,
+        latitude: float,
+        longitude: float,
+        scene: dict[str, Any],
+        bounds: dict[str, list[float]] | None,
+        anchor: list[float] | None,
+        half_extent_m: float,
+    ) -> dict[str, Any]:
+        if not bounds:
+            return self._square_polygon(latitude, longitude, half_extent_m)
+
+        minimum = bounds["min"]
+        maximum = bounds["max"]
+        anchor_point = anchor or [
+            (minimum[0] + maximum[0]) / 2.0,
+            (minimum[1] + maximum[1]) / 2.0,
+            (minimum[2] + maximum[2]) / 2.0,
+        ]
+        anchor_height = float(anchor_point[2]) if len(anchor_point) >= 3 else 0.0
+        corners = [
+            [minimum[0], minimum[1], anchor_height],
+            [maximum[0], minimum[1], anchor_height],
+            [maximum[0], maximum[1], anchor_height],
+            [minimum[0], maximum[1], anchor_height],
+        ]
+        points: list[list[float]] = []
+        for point in corners:
+            points.append(self._scene_point_to_geo(latitude, longitude, anchor_point, point))
+        if points:
+            points.append(points[0][:])
+        return {
+            "type": "Polygon",
+            "coordinates": [points],
+        }
 
     def _buildings_in_polygon_sw_frame(
         self,
@@ -321,6 +393,25 @@ class InfraredClient:
             )
         return TimePeriod(**time_period.model_dump())
 
+    def _time_period_hours(self, time_period: TimePeriodInput | None) -> float | None:
+        if time_period is None:
+            time_period = TimePeriodInput(
+                start_month=6,
+                start_day=1,
+                start_hour=9,
+                end_month=6,
+                end_day=30,
+                end_hour=17,
+            )
+
+        start = datetime(2001, time_period.start_month, time_period.start_day, time_period.start_hour)
+        end = datetime(2001, time_period.end_month, time_period.end_day, time_period.end_hour)
+        if end <= start:
+            end = end.replace(year=end.year + 1)
+
+        duration_hours = (end - start).total_seconds() / 3600.0
+        return duration_hours if duration_hours > 0 else None
+
     def _location(self, latitude: float, longitude: float):
         from infrared_sdk.models import Location
 
@@ -379,14 +470,47 @@ class InfraredClient:
         south = min(point[1] for point in coordinates)
         east = max(point[0] for point in coordinates)
         north = max(point[1] for point in coordinates)
-        if hasattr(grid, "shape") and len(grid.shape) >= 2:
-            width = float(grid.shape[1])
-            height = float(grid.shape[0])
-        else:
-            height = float(len(grid))
-            width = float(len(grid[0])) if grid else 0.0
-        # Approximate merged-grid bounds for the MVP dashboard.
-        return [west, south, east, north + (height * 0.0) + (width * 0.0)]
+        return [west, south, east, north]
+
+    def _run_area_jobs(
+        self,
+        client: Any,
+        payload: Any,
+        polygon: dict[str, Any],
+        *,
+        buildings: dict[str, Any],
+        vegetation: dict[str, Any],
+        ground_materials: dict[str, Any],
+        merge_strategy: str = "default",
+        wind_direction_deg: float | None = None,
+    ) -> Any:
+        schedule = client.run_area(
+            payload,
+            polygon,
+            buildings=buildings,
+            vegetation=vegetation,
+            ground_materials=ground_materials,
+        )
+
+        while True:
+            state = client.check_area_state(schedule)
+            if getattr(state, "is_complete", False):
+                break
+            time.sleep(1.5)
+
+        if merge_strategy == "default":
+            return client.merge_area_jobs(schedule)
+
+        return client.merge_area_jobs(
+            schedule,
+            strategy=merge_strategy,
+            wind_direction_deg=wind_direction_deg,
+        )
+
+    def _merge_strategy_for_analysis(self, analysis_name: str) -> str:
+        if analysis_name in {"wind_speed", "pedestrian_wind_comfort"}:
+            return "directional_blend"
+        return "default"
 
     def _area_layers(self, polygon: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         client = self._ensure_sdk()
@@ -406,6 +530,39 @@ class InfraredClient:
             ground_materials = getattr(ground_area, "layers", {}) or {}
 
         return buildings.buildings, vegetation, ground_materials
+
+    def _utci_notebook_layers(
+        self,
+        client: Any,
+        polygon: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Mirror the public notebook flow: fetch every live layer for the polygon.
+
+        The reference UTCI recipe pulls buildings, vegetation, and ground
+        materials directly from the SDK, then trims ground materials if the
+        polygon is too dense for a safe request payload.
+        """
+
+        buildings_area = client.buildings.get_area(polygon)
+        vegetation_area = client.vegetation.get_area(polygon) if hasattr(client, "vegetation") and client.vegetation is not None else None
+        ground_materials_area = (
+            client.ground_materials.get_area(polygon)
+            if hasattr(client, "ground_materials") and client.ground_materials is not None
+            else None
+        )
+
+        buildings = getattr(buildings_area, "buildings", {}) or {}
+        vegetation = getattr(vegetation_area, "features", {}) or {}
+
+        if ground_materials_area is None:
+            ground_materials = {}
+        elif getattr(ground_materials_area, "total_features", 0) <= 5000:
+            ground_materials = getattr(ground_materials_area, "layers", {}) or {}
+        else:
+            # Large material layers can trigger oversized payload errors on the API.
+            ground_materials = {}
+
+        return buildings, vegetation, ground_materials
 
     def _weather_bundle(
         self,
@@ -454,8 +611,12 @@ class InfraredClient:
             else (float(request.radius_m) * 2.0 if request.radius_m is not None else float(request.area_size_m))
         )
         requested_half_extent = max(requested_side / 2.0, 1.0)
-        scene_half_extent = requested_half_extent
-        polygon = self._scene_polygon(latitude, longitude, scene_half_extent) if scene_bounds else self._square_polygon(latitude, longitude, requested_half_extent)
+        scene_half_extent = max(requested_half_extent, scene_span / 2.0) if scene_bounds else requested_half_extent
+        polygon = (
+            self._scene_footprint_polygon(latitude, longitude, scene, scene_bounds, scene_anchor, scene_half_extent)
+            if scene_bounds
+            else self._square_polygon(latitude, longitude, requested_half_extent)
+        )
         if scene and scene_bounds:
             buildings_raw = self._scene_buildings(scene, scene_anchor)
             buildings = self._buildings_in_polygon_sw_frame(buildings_raw, polygon, latitude, longitude)
@@ -490,7 +651,16 @@ class InfraredClient:
                 latitude=latitude,
                 longitude=longitude,
             )
-            result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
+            result = self._run_area_jobs(
+                client,
+                payload,
+                polygon,
+                buildings=buildings,
+                vegetation=vegetation,
+                ground_materials=ground_materials,
+                merge_strategy=self._merge_strategy_for_analysis(analysis_name),
+                wind_direction_deg=float(request.wind_direction),
+            )
             return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "m/s", scene_radius_m=scene_half_extent))
 
         if analysis_name == "sky_view_factors":
@@ -503,14 +673,30 @@ class InfraredClient:
             return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "%", scene_radius_m=scene_half_extent))
 
         if analysis_name in {"direct_sun_hours", "daylight_availability"}:
+            analysis_type = (
+                AnalysesName.direct_sun_hours
+                if analysis_name == "direct_sun_hours"
+                else AnalysesName.daylight_availability
+            )
             payload = SolarModelRequest(
-                analysis_type=AnalysesName(analysis_name),
+                analysis_type=analysis_type,
                 latitude=latitude,
                 longitude=longitude,
                 time_period=self._time_period(request.time_period),
             )
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "hours", scene_radius_m=scene_half_extent))
+            return InfraredAnalysisResult(
+                analysis_name,
+                "infrared-sdk",
+                self._result_payload(
+                    result,
+                    polygon,
+                    "hours",
+                    scene_radius_m=scene_half_extent,
+                    analysis_name=analysis_name,
+                    time_period_hours=self._time_period_hours(request.time_period),
+                ),
+            )
 
         _weather_uuid, weather_data, tp = self._weather_bundle(
             latitude,
@@ -531,7 +717,16 @@ class InfraredClient:
                 longitude=longitude,
                 **wind_fields,
             )
-            result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
+            result = self._run_area_jobs(
+                client,
+                payload,
+                polygon,
+                buildings=buildings,
+                vegetation=vegetation,
+                ground_materials=ground_materials,
+                merge_strategy=self._merge_strategy_for_analysis(analysis_name),
+                wind_direction_deg=float(wind_fields.get("wind_direction", request.wind_direction)),
+            )
             return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "class index", scene_radius_m=scene_half_extent))
 
         if analysis_name == "solar_radiation":
@@ -569,7 +764,186 @@ class InfraredClient:
 
         return None
 
-    def _result_payload(self, result: Any, polygon: dict[str, Any], unit: str, scene_radius_m: float | None = None) -> dict[str, Any]:
+    def _run_utci_notebook_analysis(self, request: LiveAnalysisRequest) -> InfraredAnalysisResult | None:
+        client = self._ensure_sdk()
+        if client is None:
+            return None
+
+        latitude = request.latitude
+        longitude = request.longitude
+        requested_side = (
+            float(request.footprint_side_m)
+            if request.footprint_side_m is not None
+            else (float(request.radius_m) * 2.0 if request.radius_m is not None else float(request.area_size_m))
+        )
+        requested_half_extent = max(requested_side / 2.0, 1.0)
+        polygon = self._square_polygon(latitude, longitude, requested_half_extent)
+
+        buildings, vegetation, ground_materials = self._utci_notebook_layers(client, polygon)
+        _weather_uuid, weather_data, tp = self._weather_bundle(
+            latitude,
+            longitude,
+            request.time_period,
+            weather_file_uuid=request.weather_file_uuid,
+        )
+
+        if weather_data is None or tp is None:
+            return None
+
+        from infrared_sdk.analyses.types import AnalysesName, UtciModelBaseRequest, UtciModelRequest
+        from infrared_sdk.models import Location
+
+        payload = UtciModelRequest.from_weatherfile_payload(
+            payload=UtciModelBaseRequest(analysis_type=AnalysesName.thermal_comfort_index),
+            location=Location(latitude=latitude, longitude=longitude),
+            time_period=tp,
+            weather_data=weather_data,
+        )
+        result = client.run_area_and_wait(
+            payload,
+            polygon,
+            buildings=buildings,
+            vegetation=vegetation,
+            ground_materials=ground_materials,
+        )
+        return InfraredAnalysisResult(
+            "thermal_comfort_index",
+            "infrared-sdk",
+            self._result_payload(result, polygon, "degC", scene_radius_m=requested_half_extent),
+        )
+
+    def direct_sun_hours_analysis(
+        self,
+        request: LiveAnalysisRequest,
+        *,
+        shade_threshold_percent: float = 50.0,
+    ) -> InfraredAnalysisResult:
+        try:
+            live = self._run_real_analysis("direct_sun_hours", request)
+        except Exception:
+            logger.exception("Direct sun hours live analysis failed")
+            raise
+
+        if live is None:
+            raise RuntimeError("Direct sun hours analysis could not run with the Infrared SDK.")
+
+        grid = live.payload.get("grid")
+        period_hours = live.payload.get("time_period_hours")
+        summary = self._shade_coverage_from_grid(grid, float(period_hours) if period_hours is not None else None, shade_threshold_percent)
+        if summary is not None:
+            live.payload = {**live.payload, **summary}
+        return live
+
+    def _shade_fraction_summary(self, grid: Any, period_hours: float | None) -> float | None:
+        if grid is None or not period_hours or period_hours <= 0:
+            return None
+
+        try:
+            import numpy as np
+        except Exception:
+            np = None
+
+        if np is not None and isinstance(grid, np.ndarray):
+            with np.errstate(invalid="ignore"):
+                valid = grid[~np.isnan(grid)]
+                if valid.size == 0:
+                    return None
+                shade_fraction = 1.0 - (float(np.nanmean(valid)) / period_hours)
+        else:
+            values: list[float] = []
+            for row in grid if isinstance(grid, list) else []:
+                if not isinstance(row, list):
+                    continue
+                for value in row:
+                    if value is None:
+                        continue
+                    try:
+                        numeric = float(value)
+                    except Exception:
+                        continue
+                    if numeric == numeric:
+                        values.append(numeric)
+            if not values:
+                return None
+            shade_fraction = 1.0 - (sum(values) / float(len(values))) / period_hours
+
+        return max(0.0, min(1.0, shade_fraction))
+
+    def _mock_shade_fraction(self, results: list[dict[str, Any]]) -> float | None:
+        shade_values: list[float] = []
+        for item in results:
+            try:
+                shade_values.append(float(item["shade"]))
+            except Exception:
+                continue
+        if not shade_values:
+            return None
+        return max(0.0, min(1.0, sum(shade_values) / float(len(shade_values))))
+
+    def _shade_coverage_from_grid(self, grid: Any, period_hours: float | None, threshold_percent: float) -> dict[str, Any] | None:
+        if grid is None or not period_hours or period_hours <= 0:
+            return None
+
+        try:
+            import numpy as np
+        except Exception:
+            np = None
+
+        threshold = max(0.0, min(100.0, float(threshold_percent))) / 100.0
+
+        shade_values: list[float] = []
+        if np is not None and isinstance(grid, np.ndarray):
+            with np.errstate(invalid="ignore"):
+                for value in grid.flatten():
+                    if value is None:
+                        continue
+                    try:
+                        numeric = float(value)
+                    except Exception:
+                        continue
+                    if numeric == numeric:
+                        shade_values.append(max(0.0, min(1.0, 1.0 - numeric / period_hours)))
+        else:
+            for row in grid if isinstance(grid, list) else []:
+                if not isinstance(row, list):
+                    continue
+                for value in row:
+                    if value is None:
+                        continue
+                    try:
+                        numeric = float(value)
+                    except Exception:
+                        continue
+                    if numeric == numeric:
+                        shade_values.append(max(0.0, min(1.0, 1.0 - numeric / period_hours)))
+
+        if not shade_values:
+            return None
+
+        covered_cells = sum(1 for shade_fraction in shade_values if shade_fraction >= threshold)
+        valid_cells = len(shade_values)
+        site_shaded_fraction = covered_cells / float(valid_cells)
+        mean_shade_fraction = sum(shade_values) / float(valid_cells)
+        return {
+            "shade_threshold_percent": round(threshold * 100.0, 1),
+            "covered_cells": covered_cells,
+            "valid_cells": valid_cells,
+            "site_shaded_fraction": max(0.0, min(1.0, site_shaded_fraction)),
+            "site_shaded_percentage": round(max(0.0, min(1.0, site_shaded_fraction)) * 100.0, 1),
+            "mean_shade_fraction": max(0.0, min(1.0, mean_shade_fraction)),
+            "mean_shade_percentage": round(max(0.0, min(1.0, mean_shade_fraction)) * 100.0, 1),
+        }
+
+    def _result_payload(
+        self,
+        result: Any,
+        polygon: dict[str, Any],
+        unit: str,
+        scene_radius_m: float | None = None,
+        *,
+        analysis_name: str | None = None,
+        time_period_hours: float | None = None,
+    ) -> dict[str, Any]:
         grid = getattr(result, "merged_grid", None)
         serialized_grid = self._serialize_grid(grid) if grid is not None else []
         grid_rows, grid_cols = self._grid_shape(grid) if grid is not None else (0, 0)
@@ -595,6 +969,7 @@ class InfraredClient:
             "grid": serialized_grid,
             "grid_rows": grid_rows,
             "grid_cols": grid_cols,
+            "grid_shape": [grid_rows, grid_cols],
             "bounds": self._grid_bounds(polygon, grid) if grid is not None else [],
             "min": min_value,
             "max": max_value,
@@ -605,7 +980,18 @@ class InfraredClient:
             "cell_size_m": cell_size_m,
             "grid_span_m": footprint_side_m,
             "debug_polygon": polygon,
+            "tile_count": int(getattr(result, "total_jobs", 0) or 0),
+            "total_jobs": int(getattr(result, "total_jobs", 0) or 0),
+            "succeeded_jobs": int(getattr(result, "succeeded_jobs", 0) or 0),
+            "failed_jobs": int(getattr(result, "failed_jobs", 0) or 0),
+            "skipped_jobs": int(getattr(result, "skipped_jobs", 0) or 0),
+            "merge_strategy": getattr(result, "merge_strategy", None) or "default",
         }
+        if analysis_name in {"direct_sun_hours", "daylight_availability"}:
+            site_shade_fraction = self._shade_fraction_summary(grid, time_period_hours)
+            payload["time_period_hours"] = time_period_hours
+            payload["site_shade_fraction"] = site_shade_fraction
+            payload["site_shade_percentage"] = round(site_shade_fraction * 100.0, 1) if site_shade_fraction is not None else None
         return payload
 
     def run_live_analysis(self, analysis_name: str, request: LiveAnalysisRequest) -> InfraredAnalysisResult:
@@ -618,6 +1004,17 @@ class InfraredClient:
         if live is not None:
             return live
         return self._mock_response(analysis_name)
+
+    def run_utci_notebook_analysis(self, request: LiveAnalysisRequest) -> InfraredAnalysisResult:
+        try:
+            live = self._run_utci_notebook_analysis(request)
+        except Exception:
+            logger.exception("Notebook UTCI analysis failed; falling back to mock response")
+            live = None
+
+        if live is not None:
+            return live
+        return self._mock_response("thermal_comfort_index")
 
     def thermal_comfort_index(self, **_: Any) -> InfraredAnalysisResult:
         return self._mock_response("thermal_comfort_index")

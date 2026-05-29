@@ -617,6 +617,28 @@ class InfraredClient:
             if scene_bounds
             else self._square_polygon(latitude, longitude, requested_half_extent)
         )
+        # Footprint actually analysed, in model-local metres. Echoed in the result so
+        # the frontend renders the heatmap on the same rectangle it was computed on
+        # (output bbox == input bbox).
+        footprint_model: dict[str, Any] | None = None
+        if scene_bounds:
+            fp_min = scene_bounds["min"]
+            fp_max = scene_bounds["max"]
+            footprint_model = {
+                "min": [float(fp_min[0]), float(fp_min[1]), float(fp_min[2])],
+                "max": [float(fp_max[0]), float(fp_max[1]), float(fp_max[2])],
+                "center": [
+                    float(value)
+                    for value in (
+                        scene_anchor
+                        or [
+                            (fp_min[0] + fp_max[0]) / 2.0,
+                            (fp_min[1] + fp_max[1]) / 2.0,
+                            (fp_min[2] + fp_max[2]) / 2.0,
+                        ]
+                    )
+                ],
+            }
         if scene and scene_bounds:
             buildings_raw = self._scene_buildings(scene, scene_anchor)
             buildings = self._buildings_in_polygon_sw_frame(buildings_raw, polygon, latitude, longitude)
@@ -661,7 +683,7 @@ class InfraredClient:
                 merge_strategy=self._merge_strategy_for_analysis(analysis_name),
                 wind_direction_deg=float(request.wind_direction),
             )
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "m/s", scene_radius_m=scene_half_extent))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "m/s", scene_radius_m=scene_half_extent, footprint_model=footprint_model))
 
         if analysis_name == "sky_view_factors":
             payload = SvfModelRequest(
@@ -670,7 +692,7 @@ class InfraredClient:
                 longitude=longitude,
             )
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "%", scene_radius_m=scene_half_extent))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "%", scene_radius_m=scene_half_extent, footprint_model=footprint_model))
 
         if analysis_name in {"direct_sun_hours", "daylight_availability"}:
             analysis_type = (
@@ -693,6 +715,7 @@ class InfraredClient:
                     polygon,
                     "hours",
                     scene_radius_m=scene_half_extent,
+                    footprint_model=footprint_model,
                     analysis_name=analysis_name,
                     time_period_hours=self._time_period_hours(request.time_period),
                 ),
@@ -727,7 +750,7 @@ class InfraredClient:
                 merge_strategy=self._merge_strategy_for_analysis(analysis_name),
                 wind_direction_deg=float(wind_fields.get("wind_direction", request.wind_direction)),
             )
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "class index", scene_radius_m=scene_half_extent))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "class index", scene_radius_m=scene_half_extent, footprint_model=footprint_model))
 
         if analysis_name == "solar_radiation":
             payload = SolarRadiationModelRequest.from_weatherfile_payload(
@@ -737,7 +760,7 @@ class InfraredClient:
                 weather_data=weather_data,
             )
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "W/m^2", scene_radius_m=scene_half_extent))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "W/m^2", scene_radius_m=scene_half_extent, footprint_model=footprint_model))
 
         if analysis_name == "thermal_comfort_index":
             payload = UtciModelRequest.from_weatherfile_payload(
@@ -747,7 +770,7 @@ class InfraredClient:
                 weather_data=weather_data,
             )
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "degC", scene_radius_m=scene_half_extent))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "degC", scene_radius_m=scene_half_extent, footprint_model=footprint_model))
 
         if analysis_name == "thermal_comfort_statistics":
             payload = TcsModelRequest.from_weatherfile_payload(
@@ -760,7 +783,7 @@ class InfraredClient:
                 weather_data=weather_data,
             )
             result = client.run_area_and_wait(payload, polygon, buildings=buildings, vegetation=vegetation, ground_materials=ground_materials)
-            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "fraction", scene_radius_m=scene_half_extent))
+            return InfraredAnalysisResult(analysis_name, "infrared-sdk", self._result_payload(result, polygon, "fraction", scene_radius_m=scene_half_extent, footprint_model=footprint_model))
 
         return None
 
@@ -943,6 +966,7 @@ class InfraredClient:
         *,
         analysis_name: str | None = None,
         time_period_hours: float | None = None,
+        footprint_model: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         grid = getattr(result, "merged_grid", None)
         serialized_grid = self._serialize_grid(grid) if grid is not None else []
@@ -963,6 +987,27 @@ class InfraredClient:
         if footprint_side_m is not None and grid_rows > 0 and grid_cols > 0:
             grid_side = max(grid_rows, grid_cols)
             cell_size_m = footprint_side_m / float(max(grid_side - 1, 1))
+
+        # Rectangular footprint actually analysed, in model-local metres. The frontend
+        # renders the heatmap on exactly this rectangle so the OUTPUT bbox == the INPUT
+        # (analysis-polygon) bbox. east span -> cols/X, north span -> rows/Z.
+        grid_width_m: float | None = None
+        grid_height_m: float | None = None
+        cell_size_x_m: float | None = None
+        cell_size_y_m: float | None = None
+        if (
+            isinstance(footprint_model, dict)
+            and isinstance(footprint_model.get("min"), (list, tuple))
+            and isinstance(footprint_model.get("max"), (list, tuple))
+        ):
+            fp_min = footprint_model["min"]
+            fp_max = footprint_model["max"]
+            grid_width_m = float(fp_max[0]) - float(fp_min[0])
+            grid_height_m = float(fp_max[1]) - float(fp_min[1])
+            if grid_cols > 0:
+                cell_size_x_m = grid_width_m / float(grid_cols)
+            if grid_rows > 0:
+                cell_size_y_m = grid_height_m / float(grid_rows)
         payload = {
             "analysis_name": str(getattr(result, "analysis_type", "")),
             "unit": unit,
@@ -979,6 +1024,11 @@ class InfraredClient:
             "footprint_side_m": footprint_side_m,
             "cell_size_m": cell_size_m,
             "grid_span_m": footprint_side_m,
+            "footprint_model": footprint_model,
+            "grid_width_m": grid_width_m,
+            "grid_height_m": grid_height_m,
+            "cell_size_x_m": cell_size_x_m,
+            "cell_size_y_m": cell_size_y_m,
             "debug_polygon": polygon,
             "tile_count": int(getattr(result, "total_jobs", 0) or 0),
             "total_jobs": int(getattr(result, "total_jobs", 0) or 0),

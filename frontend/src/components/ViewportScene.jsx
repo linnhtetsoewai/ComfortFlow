@@ -33,22 +33,6 @@ function sampleGridCell(grid, row, col, { transpose = false, flipY = true } = {}
   return sourceRow[sourceColIndex] ?? null
 }
 
-function flipGridVertical(grid) {
-  if (!Array.isArray(grid) || !grid.length) return []
-
-  const rows = grid.length
-  const cols = Math.max(...grid.map((row) => (Array.isArray(row) ? row.length : 0)))
-  if (!rows || !cols) return []
-
-  return Array.from({ length: rows }, (_, row) => (
-    Array.from({ length: cols }, (_, col) => {
-      const rowValues = grid[rows - 1 - row]
-      if (!Array.isArray(rowValues)) return null
-      return rowValues[col] ?? null
-    })
-  ))
-}
-
 function createHeatmapCanvas(rows, cols) {
   const cellPx = DEBUG_HEATMAP_CORNERS ? DEBUG_HEATMAP_CELL_PX : 1
   const gutterPx = DEBUG_HEATMAP_CORNERS ? DEBUG_HEATMAP_GUTTER_PX : 0
@@ -162,7 +146,10 @@ function buildHeatmapTexture(grid, minValue, maxValue) {
     return null
   }
 
-  const renderGrid = flipGridVertical(grid)
+  // Do NOT vertically flip: the SDK grid is row 0 = south. The plane transform
+  // (rotateX + scale.x) already orients it so south -> world -Z, north -> +Z,
+  // matching the building geometry. Flipping here re-introduced an N-S mirror.
+  const renderGrid = grid
   const rows = renderGrid.length
   const cols = Math.max(...renderGrid.map((row) => (Array.isArray(row) ? row.length : 0)))
   if (!rows || !cols) return null
@@ -219,7 +206,10 @@ function buildShadeThresholdTexture(grid, periodHours, thresholdPercent) {
     return null
   }
 
-  const renderGrid = flipGridVertical(grid)
+  // Do NOT vertically flip: the SDK grid is row 0 = south. The plane transform
+  // (rotateX + scale.x) already orients it so south -> world -Z, north -> +Z,
+  // matching the building geometry. Flipping here re-introduced an N-S mirror.
+  const renderGrid = grid
   const rows = renderGrid.length
   const cols = Math.max(...renderGrid.map((row) => (Array.isArray(row) ? row.length : 0)))
   if (!rows || !cols) return null
@@ -968,31 +958,42 @@ export default function ViewportScene({
 
     let heatmapPlane = null
     if (heatmapTexture) {
-      const footprintAnchor = getFootprintAnchor(sceneData, bounds)
-      const heatmapAnchor = mapExportPoint(footprintAnchor, bounds, renderScale)
-      const heatmapSize = heatmapMetrics.heatmapSizeWorld ?? 220
-      const heatmapMaterial = new THREE.MeshBasicMaterial({
-        map: heatmapTexture,
-        transparent: true,
-        opacity: 0.68,
-        depthWrite: false,
-        depthTest: false,
-        side: THREE.DoubleSide,
-      })
-      heatmapMaterial.toneMapped = false
-      heatmapPlane = new THREE.Mesh(
-        new THREE.PlaneGeometry(heatmapSize, heatmapSize).rotateX(-Math.PI / 2),
-        heatmapMaterial,
-      )
-      // The export scene is mirrored on X via mapExportPoint, so the heatmap
-      // needs a horizontal flip to stay aligned with the rest of the geometry
-      // while preserving its north-up orientation.
-      heatmapPlane.scale.x = -1
-      heatmapPlane.position.x = heatmapAnchor.x
-      heatmapPlane.position.z = heatmapAnchor.z
-      heatmapPlane.position.y = 0.14
-      heatmapPlane.renderOrder = 20
-      scene.add(heatmapPlane)
+      // Render the heatmap on the EXACT footprint that was analysed, in model-local
+      // metres, so the raster lines up 1:1 with the geometry. The analysis polygon is
+      // the model footprint rectangle (== `bounds`); the backend also echoes it as
+      // `footprint_model`. Size a RECTANGULAR plane from that (cols -> east/world X,
+      // rows -> north/world Z) instead of forcing a square sized by the radius slider.
+      const footprint = liveUtcResult?.footprint_model
+      const fpMin = Array.isArray(footprint?.min) ? footprint.min : bounds?.min
+      const fpMax = Array.isArray(footprint?.max) ? footprint.max : bounds?.max
+      if (fpMin && fpMax) {
+        const widthM = Math.max(fpMax[0] - fpMin[0], 0.001)
+        const heightM = Math.max(fpMax[1] - fpMin[1], 0.001)
+        const centerModel = Array.isArray(footprint?.center)
+          ? footprint.center
+          : [(fpMin[0] + fpMax[0]) / 2, (fpMin[1] + fpMax[1]) / 2, (fpMin[2] + fpMax[2]) / 2]
+        const heatmapAnchor = mapExportPoint(centerModel, bounds, renderScale)
+        const heatmapMaterial = new THREE.MeshBasicMaterial({
+          map: heatmapTexture,
+          transparent: true,
+          opacity: 0.68,
+          depthWrite: false,
+          depthTest: false,
+          side: THREE.DoubleSide,
+        })
+        heatmapMaterial.toneMapped = false
+        heatmapPlane = new THREE.Mesh(
+          new THREE.PlaneGeometry(widthM * renderScale, heightM * renderScale).rotateX(-Math.PI / 2),
+          heatmapMaterial,
+        )
+        // mapExportPoint negates model X (east -> world -X); scale.x = -1 keeps the
+        // texture's east aligned. With flipGridVertical removed, grid row 0 (south)
+        // maps to world -Z and north to +Z, matching the building geometry.
+        heatmapPlane.scale.x = -1
+        heatmapPlane.position.set(heatmapAnchor.x, 0.14, heatmapAnchor.z)
+        heatmapPlane.renderOrder = 20
+        scene.add(heatmapPlane)
+      }
     }
 
     let radiusPreview = null
